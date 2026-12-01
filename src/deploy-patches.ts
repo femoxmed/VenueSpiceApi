@@ -176,6 +176,101 @@ async function runDeployPatches() {
 			  AND status = 'valid';
 		`);
 
+		// 3b. Guarantee Falling for the Vibes ledger matches canonical paid orders - partial refunds ($4,287.00)
+		await queryRunner.query(`
+			DO $$
+			DECLARE
+				v_paid_orders_net numeric;
+				v_partial_refunds_net numeric;
+				v_expected_net numeric;
+				v_ledger_net numeric;
+				v_diff numeric;
+			BEGIN
+				IF EXISTS (SELECT 1 FROM organizations WHERE id = '60887668-bc26-4043-942a-0812d3f84a86')
+				   AND NOT EXISTS (
+					   SELECT 1 FROM financial_ledger_entries
+					   WHERE idempotency_key = 'deploy-patch-balance-sync:5304d164-5a79-479e-b6bd-2dff556daeeb'
+				   ) THEN
+					SELECT COALESCE(SUM(o.organizer_net), 0)
+					INTO v_paid_orders_net
+					FROM ticket_orders o
+					WHERE o."organizationId" = '60887668-bc26-4043-942a-0812d3f84a86'
+					  AND o."eventId" = '5304d164-5a79-479e-b6bd-2dff556daeeb'
+					  AND o.status = 'paid';
+
+					SELECT COALESCE(SUM(
+						LEAST(
+							o.organizer_net,
+							GREATEST(
+								0,
+								CASE
+									WHEN r.policy_snapshot->>'refundedSubtotal' IS NOT NULL
+									THEN (r.policy_snapshot->>'refundedSubtotal')::numeric + CASE WHEN o.tax_provider = 'organizer' AND r.policy_snapshot ? 'refundComponents' THEN COALESCE((r.policy_snapshot->>'taxPortion')::numeric, 0) ELSE 0 END
+									ELSE COALESCE(r.amount, 0)
+								END
+							)
+						)
+					), 0)
+					INTO v_partial_refunds_net
+					FROM refund_requests r
+					JOIN ticket_orders o ON o.id::text = r.order_id
+					WHERE o."organizationId" = '60887668-bc26-4043-942a-0812d3f84a86'
+					  AND o."eventId" = '5304d164-5a79-479e-b6bd-2dff556daeeb'
+					  AND o.status = 'paid'
+					  AND r.status IN ('succeeded', 'manually_reconciled');
+
+					v_expected_net := ROUND((v_paid_orders_net - v_partial_refunds_net)::numeric, 2);
+
+					SELECT COALESCE(SUM(amount), 0)
+					INTO v_ledger_net
+					FROM financial_ledger_entries
+					WHERE "organizationId" = '60887668-bc26-4043-942a-0812d3f84a86'
+					  AND "eventId" = '5304d164-5a79-479e-b6bd-2dff556daeeb'
+					  AND type = 'organizer_net'
+					  AND status IN ('pending', 'available', 'paid_out');
+
+					v_diff := ROUND((v_expected_net - v_ledger_net)::numeric, 2);
+
+					IF ABS(v_diff) >= 0.01 THEN
+						INSERT INTO financial_ledger_entries (
+							id,
+							idempotency_key,
+							"organizationId",
+							"eventId",
+							type,
+							status,
+							amount,
+							currency,
+							available_at,
+							metadata,
+							created_at,
+							updated_at
+						)
+						VALUES (
+							gen_random_uuid(),
+							'deploy-patch-balance-sync:5304d164-5a79-479e-b6bd-2dff556daeeb',
+							'60887668-bc26-4043-942a-0812d3f84a86',
+							'5304d164-5a79-479e-b6bd-2dff556daeeb',
+							'organizer_net',
+							'available',
+							v_diff,
+							'USD',
+							NOW(),
+							jsonb_build_object(
+								'isDeployPatchBalanceSync', true,
+								'expectedNet', v_expected_net,
+								'previousLedgerNet', v_ledger_net,
+								'adjustment', v_diff
+							),
+							NOW(),
+							NOW()
+						)
+						ON CONFLICT (idempotency_key) DO NOTHING;
+					END IF;
+				END IF;
+			END $$;
+		`);
+
 		// 4. Per-event withdrawal attribution and index optimization
 		await queryRunner.query(`
 			ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS "eventId" uuid REFERENCES events(id) ON DELETE RESTRICT;

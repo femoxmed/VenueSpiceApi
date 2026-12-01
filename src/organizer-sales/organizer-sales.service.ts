@@ -22,6 +22,8 @@ type PaginationQuery = { page?: string | number; pageSize?: string | number; sea
 type OrderPartialRefundSummary = {
 	buyerRefunded: number;
 	organizerNetDeducted: number;
+	taxRefunded: number;
+	organizerTaxRefunded: number;
 	count: number;
 };
 
@@ -70,9 +72,15 @@ export class OrganizerSalesService {
 
 	async metrics(organizationId: string, user: SalesUser, eventId?: string) {
 		await this.ensureOrganizationAccess(organizationId, user);
-		const orders = await this.getOrders(organizationId, eventId);
+		const [orders, balance] = await Promise.all([
+			this.getOrders(organizationId, eventId),
+			this.getAdjustedBalance(organizationId, eventId, { skipSales: true }),
+		]);
 		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
-		return this.salesMetrics(orders, partialRefunds);
+		return {
+			...this.salesMetrics(orders, partialRefunds),
+			balance: this.pickBalanceSnapshot(balance),
+		};
 	}
 
 	async itemBreakdown(organizationId: string, user: SalesUser, eventId?: string) {
@@ -101,40 +109,145 @@ export class OrganizerSalesService {
 		return this.summarizeInfluencers(orders);
 	}
 
-	private salesMetrics(orders: TicketOrderEntity[], partialRefunds = new Map<string, OrderPartialRefundSummary>()) {
+	private accumulateOrderBreakdown(orders: TicketOrderEntity[]) {
+		let grossSubtotal = 0;
+		let discountAmount = 0;
+		let buyerPaid = 0;
+		let tax = 0;
+		let organizerTax = 0;
+		let stripeTax = 0;
+		let venueSpiceFees = 0;
+		let processingFees = 0;
+		let buyerPlatformFees = 0;
+		let buyerProcessingFees = 0;
+		let organizerPlatformFees = 0;
+		let organizerProcessingFees = 0;
+		let influencerCommission = 0;
+		let organizerNet = 0;
+		const feePayers = new Set<TicketOrderEntity['feePayer']>();
+
+		for (const order of orders) {
+			grossSubtotal += this.feeSnapshotNumber(order, 'grossSubtotal', Number(order.subtotal || 0));
+			discountAmount += this.feeSnapshotNumber(order, 'discountAmount', 0);
+			buyerPaid += Number(order.total || 0);
+			const orderTax = Number(order.tax || 0);
+			tax += orderTax;
+			if (order.taxProvider === 'organizer') organizerTax += orderTax;
+			else stripeTax += orderTax;
+			const platformFee = Number(order.platformFee || 0);
+			const processingFee = Number(order.processingFee || 0);
+			venueSpiceFees += platformFee;
+			processingFees += processingFee;
+			const bPlatform = this.feeSnapshotNumber(order, 'buyerPlatformFee', order.feePayer === 'buyer' ? platformFee : 0);
+			const bProc = this.feeSnapshotNumber(order, 'buyerProcessingFee', order.feePayer === 'buyer' ? processingFee : 0);
+			const oPlatform = this.feeSnapshotNumber(order, 'organizerPlatformFee', order.feePayer === 'organizer' ? platformFee : Math.max(0, platformFee - bPlatform));
+			const oProc = this.feeSnapshotNumber(order, 'organizerProcessingFee', order.feePayer === 'organizer' ? processingFee : Math.max(0, processingFee - bProc));
+			buyerPlatformFees += bPlatform;
+			buyerProcessingFees += bProc;
+			organizerPlatformFees += oPlatform;
+			organizerProcessingFees += oProc;
+			influencerCommission += this.feeSnapshotNumber(order, 'influencerCommission', 0);
+			organizerNet += Number(order.organizerNet || 0);
+			if (order.feePayer) feePayers.add(order.feePayer);
+		}
+
+		const feePayerMode: 'buyer' | 'organizer' | 'mixed' = feePayers.size === 0
+			? 'buyer'
+			: feePayers.size === 1
+				? (feePayers.values().next().value === 'organizer' ? 'organizer' : feePayers.values().next().value === 'mixed' ? 'mixed' : 'buyer')
+				: 'mixed';
+
+		return {
+			grossSubtotal: this.roundMoney(grossSubtotal),
+			discountAmount: this.roundMoney(discountAmount),
+			buyerPaid: this.roundMoney(buyerPaid),
+			tax: this.roundMoney(tax),
+			organizerTax: this.roundMoney(organizerTax),
+			stripeTax: this.roundMoney(stripeTax),
+			venueSpiceFees: this.roundMoney(venueSpiceFees),
+			processingFees: this.roundMoney(processingFees),
+			buyerPlatformFees: this.roundMoney(buyerPlatformFees),
+			buyerProcessingFees: this.roundMoney(buyerProcessingFees),
+			buyerPaidFees: this.roundMoney(buyerPlatformFees + buyerProcessingFees),
+			organizerPlatformFees: this.roundMoney(organizerPlatformFees),
+			organizerProcessingFees: this.roundMoney(organizerProcessingFees),
+			organizerAbsorbedFees: this.roundMoney(organizerPlatformFees + organizerProcessingFees),
+			influencerCommission: this.roundMoney(influencerCommission),
+			organizerNet: this.roundMoney(organizerNet),
+			feePayerMode,
+		};
+	}
+
+	private buildSummaryFromOrders(orders: TicketOrderEntity[], partialRefunds = new Map<string, OrderPartialRefundSummary>()) {
 		const paidOrders = orders.filter((order) => order.status === 'paid');
 		const pendingOrders = orders.filter((order) => order.status === 'pending');
 		const refundedOrders = orders.filter((order) => order.status === 'refunded');
+		const completedOrders = orders.filter((order) => order.status === 'paid' || order.status === 'refunded');
 		const lines = paidOrders.flatMap((order) => this.buildOrderLines(order, partialRefunds.get(order.id)));
+
+		const active = this.accumulateOrderBreakdown(paidOrders);
+		const completed = this.accumulateOrderBreakdown(completedOrders);
+		const refundedFull = this.accumulateOrderBreakdown(refundedOrders);
+
 		const partialRefundBuyerTotal = this.roundMoney(
 			paidOrders.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.buyerRefunded ?? 0), 0),
 		);
 		const partialRefundNetTotal = this.roundMoney(
 			paidOrders.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.organizerNetDeducted ?? 0), 0),
 		);
+		const partialRefundTaxTotal = this.roundMoney(
+			paidOrders.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.taxRefunded ?? 0), 0),
+		);
+		const partialRefundOrgTaxTotal = this.roundMoney(
+			paidOrders.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.organizerTaxRefunded ?? 0), 0),
+		);
+
 		const partialRefundedOrdersCount = paidOrders.filter((order) => (partialRefunds.get(order.id)?.count ?? 0) > 0).length;
-		const fullRefundsBuyerTotal = this.sum(refundedOrders, (order) => Number(order.total || 0));
-		const fullRefundsNetTotal = this.sum(refundedOrders, (order) => Number(order.organizerNet || 0));
-		const totalRefundedBuyer = this.roundMoney(fullRefundsBuyerTotal + partialRefundBuyerTotal);
-		const totalRefundedNet = this.roundMoney(fullRefundsNetTotal + partialRefundNetTotal);
-		const rawOrganizerNet = this.sum(paidOrders, (order) => Number(order.organizerNet || 0));
+		const totalRefundedBuyer = this.roundMoney(refundedFull.buyerPaid + partialRefundBuyerTotal);
+		const totalRefundedNet = this.roundMoney(refundedFull.organizerNet + partialRefundNetTotal);
+		const refundedTax = this.roundMoney(refundedFull.tax + partialRefundTaxTotal);
+		const organizerNet = this.roundMoney(Math.max(0, active.organizerNet - partialRefundNetTotal));
+		const organizerTax = this.roundMoney(Math.max(0, active.organizerTax - partialRefundOrgTaxTotal));
+		const tax = this.roundMoney(Math.max(0, completed.tax - refundedTax));
+		const stripeTax = this.roundMoney(Math.max(0, tax - organizerTax));
+		const netBuyerPaid = this.roundMoney(Math.max(0, completed.buyerPaid - totalRefundedBuyer));
 
 		return {
 			currency: paidOrders[0]?.currency || orders[0]?.currency || 'USD',
 			summary: {
-				grossSales: this.sum(paidOrders, (order) => this.feeSnapshotNumber(order, 'grossSubtotal', Number(order.subtotal || 0))),
-				buyerPaid: this.sum(paidOrders, (order) => Number(order.total || 0)),
-				tax: this.sum(paidOrders, (order) => Number(order.tax || 0)),
-				discounts: this.sum(paidOrders, (order) => this.feeSnapshotNumber(order, 'discountAmount', 0)),
-				venueSpiceFees: this.sum(paidOrders, (order) => Number(order.platformFee || 0)),
-				processingFees: this.sum(paidOrders, (order) => Number(order.processingFee || 0)),
-				influencerCommission: this.sum(paidOrders, (order) => this.feeSnapshotNumber(order, 'influencerCommission', 0)),
-				organizerNet: this.roundMoney(Math.max(0, rawOrganizerNet - partialRefundNetTotal)),
+				grossSales: active.grossSubtotal,
+				grossBeforeRefunds: completed.grossSubtotal,
+				buyerPaid: active.buyerPaid,
+				totalBuyerPaid: completed.buyerPaid,
+				netBuyerPaid,
+				tax,
+				taxBeforeRefunds: completed.tax,
+				refundedTax,
+				organizerTax,
+				stripeTax,
+				discounts: active.discountAmount,
+				discountsBeforeRefunds: completed.discountAmount,
+				venueSpiceFees: active.venueSpiceFees,
+				processingFees: active.processingFees,
+				buyerPlatformFees: active.buyerPlatformFees,
+				buyerProcessingFees: active.buyerProcessingFees,
+				buyerPaidFees: active.buyerPaidFees,
+				organizerPlatformFees: active.organizerPlatformFees,
+				organizerProcessingFees: active.organizerProcessingFees,
+				organizerAbsorbedFees: active.organizerAbsorbedFees,
+				buyerPaidFeesBeforeRefunds: completed.buyerPaidFees,
+				organizerAbsorbedFeesBeforeRefunds: completed.organizerAbsorbedFees,
+				feePayerMode: completed.feePayerMode,
+				influencerCommission: active.influencerCommission,
+				organizerBeforeRefunds: completed.organizerNet,
+				organizerNet,
 				refunds: totalRefundedBuyer,
 				refundedNet: totalRefundedNet,
 				ticketsSold: this.sum(lines.filter((line) => line.kind === 'ticket'), (line) => line.quantity),
 				merchandiseSold: this.sum(lines.filter((line) => line.kind === 'merchandise'), (line) => line.quantity),
 				orders: paidOrders.length,
+				completedOrdersCount: completedOrders.length,
+				refundedOrdersCount: refundedOrders.length + partialRefundedOrdersCount,
 			},
 			activity: {
 				pendingOrders: pendingOrders.length,
@@ -143,23 +256,31 @@ export class OrganizerSalesService {
 				partialRefundedOrders: partialRefundedOrdersCount,
 				refundedBuyerPaid: totalRefundedBuyer,
 			},
+			paidOrders,
+			lines,
 		};
+	}
+
+	private salesMetrics(orders: TicketOrderEntity[], partialRefunds = new Map<string, OrderPartialRefundSummary>()) {
+		const { currency, summary, activity } = this.buildSummaryFromOrders(orders, partialRefunds);
+		return { currency, summary, activity };
 	}
 
 	async summary(organizationId: string, user: SalesUser, eventId?: string) {
 		await this.ensureOrganizationAccess(organizationId, user);
-		const [orders, balance] = await Promise.all([this.getOrders(organizationId, eventId), this.getAdjustedBalance(organizationId, eventId)]);
+		const [orders, balance] = await Promise.all([
+			this.getOrders(organizationId, eventId),
+			this.getAdjustedBalance(organizationId, eventId, { skipSales: true }),
+		]);
 		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
-		const paidOrders = orders.filter((order) => order.status === 'paid');
-		const lines = paidOrders.flatMap((order) => this.buildOrderLines(order, partialRefunds.get(order.id)));
+		const { currency, summary, activity, paidOrders, lines } = this.buildSummaryFromOrders(orders, partialRefunds);
 
 		return {
-			...this.salesMetrics(orders, partialRefunds),
+			currency,
+			summary,
+			activity,
 			balance: {
-				pending: balance.pending,
-				available: balance.available,
-				paidOut: balance.paidOut,
-				reversed: balance.reversed,
+				...this.pickBalanceSnapshot(balance),
 				byEvent: balance.byEvent,
 			},
 			orders: paidOrders.slice(0, 8).map((order) => this.toOrderRow(order, partialRefunds.get(order.id))),
@@ -1119,12 +1240,39 @@ export class OrganizerSalesService {
 		return request;
 	}
 
-	private async getAdjustedBalance(organizationId: string, eventId?: string) {
+	private pickBalanceSnapshot(balance: Awaited<ReturnType<OrganizerSalesService['getAdjustedBalance']>>) {
+		return {
+			currency: balance.currency,
+			pending: balance.pending,
+			available: balance.available,
+			withdrawable: balance.withdrawable,
+			grossAvailable: balance.grossAvailable,
+			reserved: balance.reserved,
+			withdrawalReserved: balance.withdrawalReserved,
+			riskReserve: balance.riskReserve,
+			reservePercent: balance.reservePercent,
+			reserveExempt: balance.reserveExempt,
+			paidOut: balance.paidOut,
+			reversed: balance.reversed,
+			totalEarned: balance.totalEarned,
+		};
+	}
+
+	private async getAdjustedBalance(
+		organizationId: string,
+		eventId?: string,
+		options?: { skipSales?: boolean },
+	) {
 		const organization = await this.organizationsRepository.findOne({ where: { id: organizationId } });
-		const balance = await this.ledgerService.getBalance(organizationId, { synchronize: false, eventId });
-		const byEvent = eventId ? undefined : await this.ledgerService.getEventBalances(organizationId);
-		const reserved = await this.getReservedWithdrawalAmount(organizationId, eventId);
-		const pricing = await this.platformSettingsService.getPricingSettings();
+		const [initialBalance, rawByEvent, reservedSummary, pricing] = await Promise.all([
+			this.ledgerService.getBalance(organizationId, { synchronize: false, eventId }),
+			eventId ? Promise.resolve(undefined) : this.ledgerService.getEventBalances(organizationId),
+			this.getReservedWithdrawalSummary(organizationId),
+			this.platformSettingsService.getPricingSettings(),
+		]);
+		let balance = initialBalance;
+		let byEvent = rawByEvent;
+		const reserved = eventId ? (reservedSummary.byEventId.get(eventId) ?? 0) : reservedSummary.totalReserved;
 		const grossAvailable = Number(balance.available || 0);
 
 		let isPast12Hours = false;
@@ -1156,11 +1304,52 @@ export class OrganizerSalesService {
 
 		if (eventId) {
 			const orgBalance = await this.ledgerService.getBalance(organizationId, { synchronize: false });
-			const orgReserved = await this.getReservedWithdrawalAmount(organizationId);
+			const orgReserved = reservedSummary.totalReserved;
 			const orgGross = Number(orgBalance.available || 0);
 			const orgRiskReserve = isPast12Hours ? 0 : this.calculateRiskReserve(orgGross, pricing.organizerReservePercent);
 			const orgWithdrawable = this.roundMoney(Math.max(0, orgGross - orgReserved - orgRiskReserve));
 			withdrawable = Math.min(withdrawable, orgWithdrawable);
+		}
+
+		let salesBreakdown: ReturnType<OrganizerSalesService['buildSummaryFromOrders']> | undefined;
+		let enrichedByEvent: Array<Record<string, unknown>> | undefined = byEvent;
+		if (!options?.skipSales) {
+			const orders = await this.getOrders(organizationId, eventId);
+			const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+			salesBreakdown = this.buildSummaryFromOrders(orders, partialRefunds);
+
+			if (byEvent) {
+				const ordersByEventId = new Map<string, TicketOrderEntity[]>();
+				for (const order of orders) {
+					const eid = order.event?.id;
+					if (!eid) continue;
+					const list = ordersByEventId.get(eid) ?? [];
+					list.push(order);
+					ordersByEventId.set(eid, list);
+				}
+				enrichedByEvent = byEvent.map((eb) => {
+					const eventWithdrawalReserved = reservedSummary.byEventId.get(eb.eventId) ?? 0;
+					const eventRiskReserve = (organization?.reserveExempt || eb.isPast12Hours)
+						? 0
+						: this.calculateRiskReserve(eb.available, pricing.organizerReservePercent);
+					const eventWithdrawable = Math.min(
+						withdrawable,
+						this.roundMoney(Math.max(0, eb.available - eventWithdrawalReserved - eventRiskReserve)),
+					);
+					const eventOrders = ordersByEventId.get(eb.eventId) ?? [];
+					const eventSales = this.buildSummaryFromOrders(eventOrders, partialRefunds);
+					return {
+						...eb,
+						netEarnings: eb.grossEarnings,
+						withdrawable: eventWithdrawable,
+						withdrawalReserved: this.roundMoney(eventWithdrawalReserved),
+						riskReserve: this.roundMoney(eventRiskReserve),
+						reserved: this.roundMoney(eventWithdrawalReserved + eventRiskReserve),
+						sales: eventSales.summary,
+						activity: eventSales.activity,
+					};
+				});
+			}
 		}
 
 		return {
@@ -1173,7 +1362,8 @@ export class OrganizerSalesService {
 			reserveExempt: Boolean(organization?.reserveExempt || isPast12Hours),
 			withdrawable,
 			available: withdrawable,
-			byEvent,
+			byEvent: enrichedByEvent,
+			...(salesBreakdown ? { sales: salesBreakdown.summary, activity: salesBreakdown.activity } : {}),
 		};
 	}
 
@@ -1182,16 +1372,33 @@ export class OrganizerSalesService {
 		return this.roundMoney(Math.max(0, balance) * percent);
 	}
 
-	private async getReservedWithdrawalAmount(organizationId: string, eventId?: string) {
-		const where: any = {
-			organization: { id: organizationId },
-			status: In(['pending_review', 'approved', 'processing']),
-		};
-		if (eventId) {
-			where.event = { id: eventId };
+	private async getReservedWithdrawalSummary(organizationId: string) {
+		const requests = await this.withdrawalRequestsRepository.find({
+			where: {
+				organization: { id: organizationId },
+				status: In(['pending_review', 'approved', 'processing']),
+			},
+			relations: { event: true },
+		});
+		const byEventId = new Map<string, number>();
+		let totalReserved = 0;
+		for (const request of requests) {
+			const amt = Number(request.amount || 0);
+			totalReserved += amt;
+			const eid = request.event?.id;
+			if (eid) {
+				byEventId.set(eid, this.roundMoney((byEventId.get(eid) ?? 0) + amt));
+			}
 		}
-		const requests = await this.withdrawalRequestsRepository.find({ where });
-		return this.roundMoney(requests.reduce((sum, request) => sum + Number(request.amount || 0), 0));
+		return {
+			totalReserved: this.roundMoney(totalReserved),
+			byEventId,
+		};
+	}
+
+	private async getReservedWithdrawalAmount(organizationId: string, eventId?: string) {
+		const summary = await this.getReservedWithdrawalSummary(organizationId);
+		return eventId ? (summary.byEventId.get(eventId) ?? 0) : summary.totalReserved;
 	}
 
 	private async createStripeTransfer(
@@ -1324,18 +1531,28 @@ export class OrganizerSalesService {
 				refundComponents?: { tickets?: number };
 			} | null | undefined;
 			const organizerTaxPortion = order.taxProvider === 'organizer' ? Number(snapshot?.taxPortion || 0) : 0;
+			const rawTax = Number(snapshot?.taxPortion || 0);
 			const rawNet = snapshot?.refundedSubtotal != null
 				? Number(snapshot.refundedSubtotal) + (snapshot?.refundComponents ? organizerTaxPortion : 0)
 				: Number(refund.amount || 0);
-			const current = map.get(order.id) ?? { buyerRefunded: 0, organizerNetDeducted: 0, count: 0 };
+			const current = map.get(order.id) ?? {
+				buyerRefunded: 0,
+				organizerNetDeducted: 0,
+				taxRefunded: 0,
+				organizerTaxRefunded: 0,
+				count: 0,
+			};
 			const orderTotal = Number(order.total || 0);
 			const orderOrganizerNet = Number(order.organizerNet || 0);
+			const orderTax = Number(order.tax || 0);
 
 			current.buyerRefunded = Math.min(orderTotal, this.roundMoney(current.buyerRefunded + Number(refund.amount || 0)));
 			current.organizerNetDeducted = Math.min(
 				orderOrganizerNet,
 				this.roundMoney(current.organizerNetDeducted + Math.max(0, rawNet)),
 			);
+			current.taxRefunded = Math.min(orderTax, this.roundMoney(current.taxRefunded + Math.max(0, rawTax)));
+			current.organizerTaxRefunded = Math.min(orderTax, this.roundMoney(current.organizerTaxRefunded + Math.max(0, organizerTaxPortion)));
 			current.count += 1;
 			map.set(order.id, current);
 		}
@@ -1506,28 +1723,7 @@ export class OrganizerSalesService {
 	}
 
 	private summarizeOrders(orders: TicketOrderEntity[], partialRefunds = new Map<string, OrderPartialRefundSummary>()) {
-		const paid = orders.filter((order) => order.status === 'paid');
-		const refunded = orders.filter((order) => order.status === 'refunded');
-		const partialBuyerTotal = this.roundMoney(
-			paid.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.buyerRefunded ?? 0), 0),
-		);
-		const partialNetTotal = this.roundMoney(
-			paid.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.organizerNetDeducted ?? 0), 0),
-		);
-		return {
-			...this.emptySummary(),
-			grossSales: this.sum(paid, (order) => this.feeSnapshotNumber(order, 'grossSubtotal', Number(order.subtotal || 0))),
-			buyerPaid: this.sum(paid, (order) => Number(order.total || 0)),
-			tax: this.sum(paid, (order) => Number(order.tax || 0)),
-			discounts: this.sum(paid, (order) => this.feeSnapshotNumber(order, 'discountAmount', 0)),
-			venueSpiceFees: this.sum(paid, (order) => Number(order.platformFee || 0)),
-			processingFees: this.sum(paid, (order) => Number(order.processingFee || 0)),
-			influencerCommission: this.sum(paid, (order) => this.feeSnapshotNumber(order, 'influencerCommission', 0)),
-			organizerNet: this.roundMoney(Math.max(0, this.sum(paid, (order) => Number(order.organizerNet || 0)) - partialNetTotal)),
-			refunds: this.roundMoney(this.sum(refunded, (order) => Number(order.total || 0)) + partialBuyerTotal),
-			refundedNet: this.roundMoney(this.sum(refunded, (order) => Number(order.organizerNet || 0)) + partialNetTotal),
-			orders: paid.length,
-		};
+		return this.buildSummaryFromOrders(orders, partialRefunds).summary;
 	}
 
 	private summarizeLines(lines: SalesLine[]) {
@@ -1703,19 +1899,7 @@ export class OrganizerSalesService {
 	}
 
 	private emptySummary() {
-		return {
-			grossSales: 0,
-			buyerPaid: 0,
-			tax: 0,
-			discounts: 0,
-			venueSpiceFees: 0,
-			processingFees: 0,
-			influencerCommission: 0,
-			organizerNet: 0,
-			refunds: 0,
-			refundedNet: 0,
-			orders: 0,
-		};
+		return this.buildSummaryFromOrders([]).summary;
 	}
 
 	private emptyLineSummary(id: string, name: string, kind: SalesLine['kind']) {
