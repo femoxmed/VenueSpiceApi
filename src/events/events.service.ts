@@ -108,11 +108,16 @@ export class EventsService {
 						);
 				}),
 			)
-			.orderBy('COALESCE(event.endsAt, event.startsAt)', 'DESC')
+			.orderBy('event.startsAt', 'DESC')
 			.take(40)
 			.getMany();
 
 		const [upcomingEvents, endedEvents] = await Promise.all([upcomingPromise, endedPromise]);
+		endedEvents.sort((a, b) => {
+			const endA = new Date(a.endsAt || a.startsAt).getTime();
+			const endB = new Date(b.endsAt || b.startsAt).getTime();
+			return endB - endA;
+		});
 
 		return [
 			...upcomingEvents.map((event) => this.toPublicListingEvent(event)),
