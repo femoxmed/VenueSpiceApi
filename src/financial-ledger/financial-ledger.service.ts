@@ -206,6 +206,7 @@ export class FinancialLedgerService {
 			.addSelect("COALESCE(SUM(CASE WHEN entry.type = 'organizer_net' AND entry.status = 'available' THEN entry.amount ELSE 0 END), 0)", 'available')
 			.addSelect("COALESCE(SUM(CASE WHEN entry.type = 'organizer_net' AND entry.status = 'paid_out' AND (entry.metadata->>'paidOutAutomaticallyByStripe') = 'true' THEN entry.amount ELSE 0 END), 0)", 'legacyPaidOut')
 			.addSelect("COALESCE(SUM(CASE WHEN entry.type = 'payout' AND entry.status = 'paid_out' THEN ABS(entry.amount) ELSE 0 END), 0)", 'recordedPayouts')
+			.addSelect("COALESCE(SUM(CASE WHEN entry.type = 'organizer_net' AND entry.status = 'paid_out' THEN entry.amount ELSE 0 END), 0)", 'organizerNetPaidOut')
 			.addSelect("COALESCE(SUM(CASE WHEN entry.type = 'refund' THEN ABS(entry.amount) WHEN entry.status = 'reversed' AND entry.type = 'organizer_net' AND NOT EXISTS (SELECT 1 FROM financial_ledger_entries r WHERE r.\"orderId\" = entry.\"orderId\" AND r.type = 'refund') THEN ABS(entry.amount) ELSE 0 END), 0)", 'reversed')
 			.addSelect('MIN(entry.currency)', 'currency')
 			.where('entry.organizationId = :organizationId', { organizationId });
@@ -214,10 +215,20 @@ export class FinancialLedgerService {
 			qb.andWhere('entry.eventId = :eventId', { eventId: options.eventId });
 		}
 
-		const totals = await qb.getRawOne<{ pending: string; available: string; legacyPaidOut: string; recordedPayouts: string; reversed: string }>();
+		const totals = await qb.getRawOne<{
+			pending: string;
+			available: string;
+			legacyPaidOut: string;
+			recordedPayouts: string;
+			organizerNetPaidOut: string;
+			reversed: string;
+		}>();
 		const pending = Number(totals?.pending || 0);
 		const available = Number(totals?.available || 0);
-		const paidOut = Number(totals?.legacyPaidOut || 0) + Number(totals?.recordedPayouts || 0);
+		// Payout ledger rows created before per-event attribution have eventId = NULL; use paid_out organizer_net rows when filtering by eventId.
+		const paidOut = options.eventId
+			? Number(totals?.organizerNetPaidOut || 0)
+			: Number(totals?.legacyPaidOut || 0) + Number(totals?.recordedPayouts || 0);
 		const reversed = Number(totals?.reversed || 0);
 		return {
 			currency: (totals as { currency?: string })?.currency || 'USD',
