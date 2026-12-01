@@ -12,12 +12,18 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { OrganizationMemberEntity } from '../organizations/entities/organization-member.entity';
 import { OrganizationEntity } from '../organizations/entities/organization.entity';
+import { RefundRequestEntity } from '../refunds/entities/refund-request.entity';
 import { TicketOrderEntity } from '../ticket-orders/entities/ticket-order.entity';
 import { TicketOrderItemEntity } from '../ticket-orders/entities/ticket-order-item.entity';
 import { WithdrawalRequestEntity } from './entities/withdrawal-request.entity';
 
 type SalesUser = { id: string; email?: string; role: Role };
 type PaginationQuery = { page?: string | number; pageSize?: string | number; search?: string; status?: string; eventId?: string };
+type OrderPartialRefundSummary = {
+	buyerRefunded: number;
+	organizerNetDeducted: number;
+	count: number;
+};
 
 type SalesLine = {
 	id: string;
@@ -53,6 +59,8 @@ export class OrganizerSalesService {
 		private readonly eventsRepository: Repository<EventEntity>,
 		@InjectRepository(WithdrawalRequestEntity)
 		private readonly withdrawalRequestsRepository: Repository<WithdrawalRequestEntity>,
+		@InjectRepository(RefundRequestEntity)
+		private readonly refundsRepository: Repository<RefundRequestEntity>,
 		private readonly ledgerService: FinancialLedgerService,
 		private readonly configService: ConfigService,
 		private readonly auditService: AuditService,
@@ -62,13 +70,18 @@ export class OrganizerSalesService {
 
 	async metrics(organizationId: string, user: SalesUser, eventId?: string) {
 		await this.ensureOrganizationAccess(organizationId, user);
-		return this.salesMetrics(await this.getOrders(organizationId, eventId));
+		const orders = await this.getOrders(organizationId, eventId);
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+		return this.salesMetrics(orders, partialRefunds);
 	}
 
 	async itemBreakdown(organizationId: string, user: SalesUser, eventId?: string) {
 		await this.ensureOrganizationAccess(organizationId, user);
 		const orders = await this.getOrders(organizationId, eventId);
-		const lines = orders.filter((order) => order.status === 'paid').flatMap((order) => this.buildOrderLines(order));
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+		const lines = orders
+			.filter((order) => order.status === 'paid')
+			.flatMap((order) => this.buildOrderLines(order, partialRefunds.get(order.id)));
 		return {
 			tickets: this.summarizeLines(lines.filter((line) => line.kind === 'ticket')),
 			merchandise: this.summarizeLines(lines.filter((line) => line.kind === 'merchandise')),
@@ -88,11 +101,23 @@ export class OrganizerSalesService {
 		return this.summarizeInfluencers(orders);
 	}
 
-	private salesMetrics(orders: TicketOrderEntity[]) {
+	private salesMetrics(orders: TicketOrderEntity[], partialRefunds = new Map<string, OrderPartialRefundSummary>()) {
 		const paidOrders = orders.filter((order) => order.status === 'paid');
 		const pendingOrders = orders.filter((order) => order.status === 'pending');
 		const refundedOrders = orders.filter((order) => order.status === 'refunded');
-		const lines = paidOrders.flatMap((order) => this.buildOrderLines(order));
+		const lines = paidOrders.flatMap((order) => this.buildOrderLines(order, partialRefunds.get(order.id)));
+		const partialRefundBuyerTotal = this.roundMoney(
+			paidOrders.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.buyerRefunded ?? 0), 0),
+		);
+		const partialRefundNetTotal = this.roundMoney(
+			paidOrders.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.organizerNetDeducted ?? 0), 0),
+		);
+		const partialRefundedOrdersCount = paidOrders.filter((order) => (partialRefunds.get(order.id)?.count ?? 0) > 0).length;
+		const fullRefundsBuyerTotal = this.sum(refundedOrders, (order) => Number(order.total || 0));
+		const fullRefundsNetTotal = this.sum(refundedOrders, (order) => Number(order.organizerNet || 0));
+		const totalRefundedBuyer = this.roundMoney(fullRefundsBuyerTotal + partialRefundBuyerTotal);
+		const totalRefundedNet = this.roundMoney(fullRefundsNetTotal + partialRefundNetTotal);
+		const rawOrganizerNet = this.sum(paidOrders, (order) => Number(order.organizerNet || 0));
 
 		return {
 			currency: paidOrders[0]?.currency || orders[0]?.currency || 'USD',
@@ -104,8 +129,9 @@ export class OrganizerSalesService {
 				venueSpiceFees: this.sum(paidOrders, (order) => Number(order.platformFee || 0)),
 				processingFees: this.sum(paidOrders, (order) => Number(order.processingFee || 0)),
 				influencerCommission: this.sum(paidOrders, (order) => this.feeSnapshotNumber(order, 'influencerCommission', 0)),
-				organizerNet: this.sum(paidOrders, (order) => Number(order.organizerNet || 0)),
-				refunds: this.sum(refundedOrders, (order) => Number(order.total || 0)),
+				organizerNet: this.roundMoney(Math.max(0, rawOrganizerNet - partialRefundNetTotal)),
+				refunds: totalRefundedBuyer,
+				refundedNet: totalRefundedNet,
 				ticketsSold: this.sum(lines.filter((line) => line.kind === 'ticket'), (line) => line.quantity),
 				merchandiseSold: this.sum(lines.filter((line) => line.kind === 'merchandise'), (line) => line.quantity),
 				orders: paidOrders.length,
@@ -113,8 +139,9 @@ export class OrganizerSalesService {
 			activity: {
 				pendingOrders: pendingOrders.length,
 				pendingBuyerPaid: this.sum(pendingOrders, (order) => Number(order.total || 0)),
-				refundedOrders: refundedOrders.length,
-				refundedBuyerPaid: this.sum(refundedOrders, (order) => Number(order.total || 0)),
+				refundedOrders: refundedOrders.length + partialRefundedOrdersCount,
+				partialRefundedOrders: partialRefundedOrdersCount,
+				refundedBuyerPaid: totalRefundedBuyer,
 			},
 		};
 	}
@@ -122,13 +149,12 @@ export class OrganizerSalesService {
 	async summary(organizationId: string, user: SalesUser, eventId?: string) {
 		await this.ensureOrganizationAccess(organizationId, user);
 		const [orders, balance] = await Promise.all([this.getOrders(organizationId, eventId), this.getAdjustedBalance(organizationId, eventId)]);
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
 		const paidOrders = orders.filter((order) => order.status === 'paid');
-		const pendingOrders = orders.filter((order) => order.status === 'pending');
-		const refundedOrders = orders.filter((order) => order.status === 'refunded');
-		const lines = paidOrders.flatMap((order) => this.buildOrderLines(order));
+		const lines = paidOrders.flatMap((order) => this.buildOrderLines(order, partialRefunds.get(order.id)));
 
 		return {
-			...this.salesMetrics(orders),
+			...this.salesMetrics(orders, partialRefunds),
 			balance: {
 				pending: balance.pending,
 				available: balance.available,
@@ -136,7 +162,7 @@ export class OrganizerSalesService {
 				reversed: balance.reversed,
 				byEvent: balance.byEvent,
 			},
-			orders: paidOrders.slice(0, 8).map((order) => this.toOrderRow(order)),
+			orders: paidOrders.slice(0, 8).map((order) => this.toOrderRow(order, partialRefunds.get(order.id))),
 			byEvent: this.groupLinesBy(lines, (line, order) => ({
 				id: order.event?.id || 'unknown',
 				name: order.event?.title || 'Event',
@@ -152,8 +178,10 @@ export class OrganizerSalesService {
 	async orders(organizationId: string, user: SalesUser, query: PaginationQuery = {}) {
 		await this.ensureOrganizationAccess(organizationId, user);
 		if (!this.hasPaginationQuery(query)) {
-			const orders = this.filterOrdersByStatus(await this.getOrders(organizationId, query.eventId), query.status);
-			return orders.map((order) => this.toOrderRow(order));
+			const allOrders = await this.getOrders(organizationId, query.eventId);
+			const partialRefunds = await this.getPartialRefundsByOrderId(allOrders);
+			const filtered = this.filterOrdersByStatus(allOrders, query.status, partialRefunds);
+			return filtered.map((order) => this.toOrderRow(order, partialRefunds.get(order.id)));
 		}
 		const pagination = this.parsePagination(query);
 		const status = this.normalizeOrderStatus(query.status);
@@ -168,7 +196,16 @@ export class OrganizerSalesService {
 			.addOrderBy('order.createdAt', 'DESC')
 			.skip((pagination.page - 1) * pagination.pageSize)
 			.take(pagination.pageSize);
-		if (status) {
+		if (status === 'refunded') {
+			builder.andWhere(
+				new Brackets((qb) => {
+					qb.where('order.status = :refundedStatus', { refundedStatus: 'refunded' }).orWhere(
+						"order.status = :paidStatus AND EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id = order.id::text AND r.status IN ('succeeded', 'manually_reconciled'))",
+						{ paidStatus: 'paid' },
+					);
+				}),
+			);
+		} else if (status) {
 			builder.andWhere('order.status = :status', { status });
 		}
 		if (query.eventId?.trim()) {
@@ -186,7 +223,13 @@ export class OrganizerSalesService {
 			);
 		}
 		const [orders, total] = await builder.getManyAndCount();
-		return this.paginated(orders.map((order) => this.toOrderRow(order)), total, pagination.page, pagination.pageSize);
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+		return this.paginated(
+			orders.map((order) => this.toOrderRow(order, partialRefunds.get(order.id))),
+			total,
+			pagination.page,
+			pagination.pageSize,
+		);
 	}
 
 	async orderDetail(organizationId: string, orderId: string, user: SalesUser) {
@@ -195,7 +238,8 @@ export class OrganizerSalesService {
 			where: { id: orderId, organization: { id: organizationId } },
 		});
 		if (!order) throw new NotFoundException('Sale not found');
-		return this.toOrderDetail(order);
+		const partialRefunds = await this.getPartialRefundsByOrderId([order]);
+		return this.toOrderDetail(order, partialRefunds.get(order.id));
 	}
 
 	async eventDetail(organizationId: string, eventId: string, user: SalesUser) {
@@ -210,7 +254,10 @@ export class OrganizerSalesService {
 				merchandise: [],
 			};
 		}
-		const lines = orders.filter((order) => order.status === 'paid').flatMap((order) => this.buildOrderLines(order));
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+		const lines = orders
+			.filter((order) => order.status === 'paid')
+			.flatMap((order) => this.buildOrderLines(order, partialRefunds.get(order.id)));
 		return {
 			eventId,
 			event: {
@@ -219,8 +266,8 @@ export class OrganizerSalesService {
 				startsAt: orders[0].event?.startsAt,
 				endsAt: orders[0].event?.endsAt,
 			},
-			summary: this.summarizeOrders(orders),
-			orders: orders.map((order) => this.toOrderRow(order)),
+			summary: this.summarizeOrders(orders, partialRefunds),
+			orders: orders.map((order) => this.toOrderRow(order, partialRefunds.get(order.id))),
 			tickets: this.summarizeLines(lines.filter((line) => line.kind === 'ticket')),
 			merchandise: this.summarizeLines(lines.filter((line) => line.kind === 'merchandise')),
 		};
@@ -229,9 +276,10 @@ export class OrganizerSalesService {
 	async ticketDetail(organizationId: string, ticketTypeId: string, user: SalesUser, query: { status?: string } = {}) {
 		await this.ensureOrganizationAccess(organizationId, user);
 		const orders = await this.getOrders(organizationId);
-		const filteredOrders = this.filterOrdersByStatus(orders, query.status || 'paid');
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+		const filteredOrders = this.filterOrdersByStatus(orders, query.status || 'paid', partialRefunds);
 		const lines = filteredOrders.flatMap((order) =>
-			this.buildOrderLines(order).filter((line) => line.kind === 'ticket' && line.itemId === ticketTypeId),
+			this.buildOrderLines(order, partialRefunds.get(order.id)).filter((line) => line.kind === 'ticket' && line.itemId === ticketTypeId),
 		);
 		const ticketType = await this.ticketTypesRepository.findOne({
 			where: { id: ticketTypeId },
@@ -247,7 +295,7 @@ export class OrganizerSalesService {
 		return {
 			ticket: ticketType ?? null,
 			summary: this.summarizeLines(lines)[0] ?? this.emptyLineSummary(ticketTypeId, name, 'ticket'),
-			orders: matchingOrders.map((order) => this.toOrderRow(order)),
+			orders: matchingOrders.map((order) => this.toOrderRow(order, partialRefunds.get(order.id))),
 			lines,
 		};
 	}
@@ -255,9 +303,10 @@ export class OrganizerSalesService {
 	async merchandiseDetail(organizationId: string, merchId: string, user: SalesUser, query: { status?: string } = {}) {
 		await this.ensureOrganizationAccess(organizationId, user);
 		const orders = await this.getOrders(organizationId);
-		const filteredOrders = this.filterOrdersByStatus(orders, query.status || 'paid');
+		const partialRefunds = await this.getPartialRefundsByOrderId(orders);
+		const filteredOrders = this.filterOrdersByStatus(orders, query.status || 'paid', partialRefunds);
 		const lines = filteredOrders.flatMap((order) =>
-			this.buildOrderLines(order).filter((line) => line.kind === 'merchandise' && line.itemId === merchId),
+			this.buildOrderLines(order, partialRefunds.get(order.id)).filter((line) => line.kind === 'merchandise' && line.itemId === merchId),
 		);
 		if (!lines.length) {
 			return {
@@ -271,7 +320,7 @@ export class OrganizerSalesService {
 		return {
 			merchandiseId: merchId,
 			summary: this.summarizeLines(lines)[0],
-			orders: filteredOrders.filter((order) => orderIds.has(order.id)).map((order) => this.toOrderRow(order)),
+			orders: filteredOrders.filter((order) => orderIds.has(order.id)).map((order) => this.toOrderRow(order, partialRefunds.get(order.id))),
 			lines,
 		};
 	}
@@ -1253,9 +1302,60 @@ export class OrganizerSalesService {
 		return undefined;
 	}
 
-	private filterOrdersByStatus(orders: TicketOrderEntity[], status?: string) {
+	private async getPartialRefundsByOrderId(orders: TicketOrderEntity[]) {
+		const paidOrders = orders.filter((order) => order.status === 'paid');
+		const map = new Map<string, OrderPartialRefundSummary>();
+		if (!paidOrders.length) return map;
+
+		const paidOrderById = new Map(paidOrders.map((order) => [order.id, order]));
+		const refunds = await this.refundsRepository
+			.createQueryBuilder('refund')
+			.where('refund.orderId IN (:...orderIds)', { orderIds: paidOrders.map((order) => order.id) })
+			.andWhere("refund.status IN ('succeeded', 'manually_reconciled')")
+			.getMany();
+
+		for (const refund of refunds) {
+			const order = paidOrderById.get(refund.orderId);
+			if (!order) continue;
+
+			const snapshot = refund.policySnapshot as {
+				refundedSubtotal?: number;
+				taxPortion?: number;
+				refundComponents?: { tickets?: number };
+			} | null | undefined;
+			const organizerTaxPortion = order.taxProvider === 'organizer' ? Number(snapshot?.taxPortion || 0) : 0;
+			const rawNet = snapshot?.refundedSubtotal != null
+				? Number(snapshot.refundedSubtotal) + (snapshot?.refundComponents ? organizerTaxPortion : 0)
+				: Number(refund.amount || 0);
+			const current = map.get(order.id) ?? { buyerRefunded: 0, organizerNetDeducted: 0, count: 0 };
+			const orderTotal = Number(order.total || 0);
+			const orderOrganizerNet = Number(order.organizerNet || 0);
+
+			current.buyerRefunded = Math.min(orderTotal, this.roundMoney(current.buyerRefunded + Number(refund.amount || 0)));
+			current.organizerNetDeducted = Math.min(
+				orderOrganizerNet,
+				this.roundMoney(current.organizerNetDeducted + Math.max(0, rawNet)),
+			);
+			current.count += 1;
+			map.set(order.id, current);
+		}
+
+		return map;
+	}
+
+	private filterOrdersByStatus(
+		orders: TicketOrderEntity[],
+		status?: string,
+		partialRefunds?: Map<string, OrderPartialRefundSummary>,
+	) {
 		const normalized = this.normalizeOrderStatus(status);
-		return normalized ? orders.filter((order) => order.status === normalized) : orders;
+		if (!normalized) return orders;
+		if (normalized === 'refunded' && partialRefunds) {
+			return orders.filter(
+				(order) => order.status === 'refunded' || (order.status === 'paid' && (partialRefunds.get(order.id)?.count ?? 0) > 0),
+			);
+		}
+		return orders.filter((order) => order.status === normalized);
 	}
 
 	private paginated<T>(items: T[], total: number, page: number, pageSize: number) {
@@ -1268,8 +1368,21 @@ export class OrganizerSalesService {
 		};
 	}
 
-	private toOrderRow(order: TicketOrderEntity) {
-		const lines = this.buildOrderLines(order);
+	private toOrderRow(order: TicketOrderEntity, partialRefund?: OrderPartialRefundSummary) {
+		const lines = this.buildOrderLines(order, partialRefund);
+		const originalOrganizerNet = Number(order.organizerNet || 0);
+		const partialNetDeducted = order.status === 'paid' ? (partialRefund?.organizerNetDeducted ?? 0) : 0;
+		const partialBuyerRefunded = order.status === 'paid' ? (partialRefund?.buyerRefunded ?? 0) : 0;
+		const isPartiallyRefunded = order.status === 'paid' && Boolean(partialRefund && partialRefund.count > 0);
+		const effectiveOrganizerNet = order.status === 'refunded'
+			? 0
+			: this.roundMoney(Math.max(0, originalOrganizerNet - partialNetDeducted));
+		const refundedAmount = order.status === 'refunded'
+			? Number(order.total || 0)
+			: partialBuyerRefunded;
+		const refundedOrganizerNet = order.status === 'refunded'
+			? originalOrganizerNet
+			: partialNetDeducted;
 		return {
 			id: order.id,
 			eventId: order.event?.id,
@@ -1286,7 +1399,11 @@ export class OrganizerSalesService {
 			venueSpiceFees: Number(order.platformFee || 0),
 			processingFees: Number(order.processingFee || 0),
 			influencerCommission: this.feeSnapshotNumber(order, 'influencerCommission', 0),
-			organizerNet: Number(order.organizerNet || 0),
+			organizerNet: effectiveOrganizerNet,
+			originalOrganizerNet,
+			refundedAmount,
+			refundedOrganizerNet,
+			isPartiallyRefunded,
 			feePayer: order.feePayer,
 			couponCode: order.referralCode?.code ?? this.feeSnapshotString(order, 'discountCode'),
 			ticketQuantity: lines.filter((line) => line.kind === 'ticket').reduce((sum, line) => sum + line.quantity, 0),
@@ -1300,9 +1417,9 @@ export class OrganizerSalesService {
 		};
 	}
 
-	private toOrderDetail(order: TicketOrderEntity) {
+	private toOrderDetail(order: TicketOrderEntity, partialRefund?: OrderPartialRefundSummary) {
 		return {
-			...this.toOrderRow(order),
+			...this.toOrderRow(order, partialRefund),
 			stripeCheckoutSessionId: order.stripeCheckoutSessionId,
 			stripePaymentIntentId: order.stripePaymentIntentId,
 			termsAcceptedAt: this.toIso(order.termsAcceptedAt),
@@ -1310,13 +1427,13 @@ export class OrganizerSalesService {
 			updatedAt: this.toIso(order.updatedAt),
 			event: order.event,
 			organization: order.organization,
-			items: this.buildOrderLines(order),
+			items: this.buildOrderLines(order, partialRefund),
 			feeSnapshot: order.feeSnapshot,
 			providerPayload: order.providerPayload,
 		};
 	}
 
-	private buildOrderLines(order: TicketOrderEntity): SalesLine[] {
+	private buildOrderLines(order: TicketOrderEntity, partialRefund?: OrderPartialRefundSummary): SalesLine[] {
 		const ticketGross = order.items.reduce((sum, item) => sum + Number(item.lineTotal || 0), 0);
 		const addOns = this.getOrderAddOns(order);
 		const addOnGross = addOns.reduce((sum, item) => sum + Number(item.lineTotal || 0), 0);
@@ -1325,7 +1442,9 @@ export class OrganizerSalesService {
 		const influencerCommission = this.feeSnapshotNumber(order, 'influencerCommission', 0);
 		const platformFee = Number(order.platformFee || 0);
 		const processingFee = Number(order.processingFee || 0);
-		const organizerNet = Number(order.organizerNet || 0);
+		const organizerNet = this.roundMoney(
+			Math.max(0, Number(order.organizerNet || 0) - (order.status === 'paid' ? (partialRefund?.organizerNetDeducted ?? 0) : 0)),
+		);
 		const allocate = (gross: number) => {
 			const ratio = grossSubtotal > 0 ? gross / grossSubtotal : 0;
 			return {
@@ -1386,9 +1505,15 @@ export class OrganizerSalesService {
 		}).filter((item) => item.quantity > 0);
 	}
 
-	private summarizeOrders(orders: TicketOrderEntity[]) {
+	private summarizeOrders(orders: TicketOrderEntity[], partialRefunds = new Map<string, OrderPartialRefundSummary>()) {
 		const paid = orders.filter((order) => order.status === 'paid');
 		const refunded = orders.filter((order) => order.status === 'refunded');
+		const partialBuyerTotal = this.roundMoney(
+			paid.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.buyerRefunded ?? 0), 0),
+		);
+		const partialNetTotal = this.roundMoney(
+			paid.reduce((sum, order) => sum + (partialRefunds.get(order.id)?.organizerNetDeducted ?? 0), 0),
+		);
 		return {
 			...this.emptySummary(),
 			grossSales: this.sum(paid, (order) => this.feeSnapshotNumber(order, 'grossSubtotal', Number(order.subtotal || 0))),
@@ -1398,8 +1523,9 @@ export class OrganizerSalesService {
 			venueSpiceFees: this.sum(paid, (order) => Number(order.platformFee || 0)),
 			processingFees: this.sum(paid, (order) => Number(order.processingFee || 0)),
 			influencerCommission: this.sum(paid, (order) => this.feeSnapshotNumber(order, 'influencerCommission', 0)),
-			organizerNet: this.sum(paid, (order) => Number(order.organizerNet || 0)),
-			refunds: this.sum(refunded, (order) => Number(order.total || 0)),
+			organizerNet: this.roundMoney(Math.max(0, this.sum(paid, (order) => Number(order.organizerNet || 0)) - partialNetTotal)),
+			refunds: this.roundMoney(this.sum(refunded, (order) => Number(order.total || 0)) + partialBuyerTotal),
+			refundedNet: this.roundMoney(this.sum(refunded, (order) => Number(order.organizerNet || 0)) + partialNetTotal),
 			orders: paid.length,
 		};
 	}
@@ -1587,6 +1713,7 @@ export class OrganizerSalesService {
 			influencerCommission: 0,
 			organizerNet: 0,
 			refunds: 0,
+			refundedNet: 0,
 			orders: 0,
 		};
 	}
@@ -1623,7 +1750,7 @@ export class OrganizerSalesService {
 
 	private roundSummary<T extends Record<string, unknown>>(record: T) {
 		const next = { ...record };
-		for (const key of ['gross', 'buyerPaid', 'tax', 'discount', 'discounts', 'commission', 'influencerCommission', 'venueSpiceFee', 'venueSpiceFees', 'processingFee', 'processingFees', 'organizerNet', 'refunds']) {
+		for (const key of ['gross', 'buyerPaid', 'tax', 'discount', 'discounts', 'commission', 'influencerCommission', 'venueSpiceFee', 'venueSpiceFees', 'processingFee', 'processingFees', 'organizerNet', 'refunds', 'refundedNet']) {
 			if (key in next) {
 				next[key as keyof T] = this.roundMoney(Number(next[key] || 0)) as T[keyof T];
 			}

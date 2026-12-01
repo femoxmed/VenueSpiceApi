@@ -324,7 +324,17 @@ export class RefundsService {
    refund.completedAt = refund.status === 'succeeded' ? new Date() : null;
    if (refund.status === 'succeeded') {
     const components=refund.policySnapshot && 'refundComponents' in refund.policySnapshot ? refund.policySnapshot.refundComponents : null;
-    if(!components || components.tickets>0) await this.markOrderRefunded(refund.order, manager);
+    const isFullTicketRefund = !components || components.tickets > 0;
+    if (isFullTicketRefund) await this.markOrderRefunded(refund.order, manager);
+    const organizerTaxPortion = refund.order.taxProvider === 'organizer' ? Number(refund.policySnapshot?.taxPortion || 0) : 0;
+    const organizerNetDeduction = isFullTicketRefund
+     ? Number(refund.order.organizerNet || 0)
+     : Math.min(Number(refund.order.organizerNet || 0), this.roundMoney(Number(components?.tickets || 0) + organizerTaxPortion));
+    await this.syncLedgerForRefund(manager, refund.order, refund, {
+     isFullRefund: isFullTicketRefund,
+     organizerNetDeduction,
+     ledgerPrefix: 'stripe-refund-ledger',
+    });
     completed = true;
    }
    await manager.save(RefundRequestEntity, refund);
@@ -566,11 +576,20 @@ export class RefundsService {
 		const existingRefunds = await this.refundsRepository.find({
 			where: { orderId },
 		});
-		const alreadyRefunded = existingRefunds
-			.filter((r) => ['succeeded', 'manually_reconciled'].includes(r.status))
-			.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+		const completedExistingRefunds = existingRefunds.filter((r) =>
+			['succeeded', 'manually_reconciled'].includes(r.status),
+		);
+		const alreadyRefunded = completedExistingRefunds.reduce(
+			(sum, r) => sum + Number(r.amount || 0),
+			0,
+		);
+		const alreadyDeductedOrganizerNet = completedExistingRefunds.reduce((sum, r) => {
+			const snapshot = r.policySnapshot as { refundedSubtotal?: number } | null | undefined;
+			const net = snapshot?.refundedSubtotal != null ? Number(snapshot.refundedSubtotal) : Number(r.amount || 0);
+			return sum + (Number.isFinite(net) ? net : 0);
+		}, 0);
 
-		const remainingRefundable = Math.max(0, orderTotal - alreadyRefunded);
+		const remainingRefundable = Math.max(0, this.roundMoney(orderTotal - alreadyRefunded));
 		if (refundAmount > remainingRefundable + 0.01) {
 			throw new BadRequestException(
 				`Refund amount (${refundAmount.toFixed(2)}) exceeds remaining refundable balance on order (${remainingRefundable.toFixed(2)}).`,
@@ -578,22 +597,33 @@ export class RefundsService {
 		}
 
 		const isFullRefund = dto.refundType === 'full' || Math.abs(refundAmount - orderTotal) < 0.01 || Math.abs(refundAmount - remainingRefundable) < 0.01;
+		const orderOrganizerNet = Number(order.organizerNet || 0);
+		const remainingOrganizerNet = Math.max(0, this.roundMoney(orderOrganizerNet - alreadyDeductedOrganizerNet));
 
-		// Calculate organizer net deduction
-		// If fee payer is buyer, organizerNet = subtotal (or ticket price).
-		// Deduct proportional subtotal/net from organizer.
-		const ratio = orderTotal > 0 ? Math.min(1, refundAmount / orderTotal) : 0;
-		const organizerNetDeduction = isFullRefund
-			? Number(order.organizerNet || 0)
-			: Math.round(Number(order.organizerNet || 0) * ratio * 100) / 100;
+		// Calculate organizer net deduction:
+		// - Full refund: deduct any remaining organizerNet not yet deducted by prior partials.
+		// - Explicit override: respect admin-specified organizerNetDeduction up to remainingOrganizerNet.
+		// - Buyer-paid fees partial refund: deduct the refunded ticket/organizer portion directly (up to remainingOrganizerNet) instead of prorating against buyer fees.
+		// - Organizer-paid / mixed fees partial refund: prorate against order total.
+		let organizerNetDeduction: number;
+		if (isFullRefund) {
+			organizerNetDeduction = remainingOrganizerNet;
+		} else if (typeof dto.organizerNetDeduction === 'number' && Number.isFinite(dto.organizerNetDeduction)) {
+			organizerNetDeduction = Math.min(remainingOrganizerNet, Math.max(0, this.roundMoney(dto.organizerNetDeduction)));
+		} else if (order.feePayer === 'buyer') {
+			organizerNetDeduction = Math.min(remainingOrganizerNet, this.roundMoney(refundAmount));
+		} else {
+			const ratio = orderTotal > 0 ? Math.min(1, refundAmount / orderTotal) : 0;
+			organizerNetDeduction = Math.min(remainingOrganizerNet, this.roundMoney(orderOrganizerNet * ratio));
+		}
 
 		const policySnapshot = {
 			refundAmount,
 			refundedSubtotal: organizerNetDeduction,
-			refundedFees: Math.max(0, refundAmount - organizerNetDeduction),
+			refundedFees: Math.max(0, this.roundMoney(refundAmount - organizerNetDeduction)),
 			taxPortion: 0,
 			isExternalReconciliation: true,
-			refundType: dto.refundType,
+			refundType: isFullRefund ? 'full' : dto.refundType,
 			method: dto.method || 'stripe',
 			externalReference: dto.externalReference || dto.stripeRefundId || null,
 			evidenceUrl: dto.evidenceUrl || null,
@@ -658,85 +688,11 @@ export class RefundsService {
 			}
 
 			// Synchronize financial ledger entry
-			if (order.organization) {
-				const ledgerRepo = manager.getRepository(FinancialLedgerEntryEntity);
-				if (isFullRefund) {
-					// Mark existing organizer_net as reversed
-					await ledgerRepo
-						.createQueryBuilder()
-						.update(FinancialLedgerEntryEntity)
-						.set({ status: 'reversed' })
-						.where('"orderId" = :orderId', { orderId: order.id })
-						.andWhere('type = :type', { type: 'organizer_net' })
-						.execute();
-
-					// Insert/update refund ledger debit entry
-					const refundLedgerKey = `ticket-order:${order.id}:refund`;
-					const existingRefundEntry = await ledgerRepo.findOne({ where: { idempotencyKey: refundLedgerKey } });
-					const refundPayload = {
-						idempotencyKey: refundLedgerKey,
-						organization: order.organization,
-						event: order.event,
-						order,
-						type: 'refund' as const,
-						amount: -Number(order.organizerNet || 0),
-						status: 'reversed' as const,
-						currency: order.currency || 'USD',
-						availableAt: new Date(),
-						metadata: {
-							refundRequestId: savedRefund.id,
-							isFullRefund: true,
-							reconciliationMethod: savedRefund.reconciliationMethod,
-						},
-					};
-					if (existingRefundEntry) {
-						Object.assign(existingRefundEntry, refundPayload);
-						await ledgerRepo.save(existingRefundEntry);
-					} else {
-						await ledgerRepo.save(ledgerRepo.create(refundPayload));
-					}
-				} else if (organizerNetDeduction > 0) {
-					// Partial refund: insert a specific refund debit entry for this refund request
-					const refundLedgerKey = `manual-refund-ledger:${savedRefund.id}`;
-					const existingPartialEntry = await ledgerRepo.findOne({ where: { idempotencyKey: refundLedgerKey } });
-					const partialPayload = {
-						idempotencyKey: refundLedgerKey,
-						organization: order.organization,
-						event: order.event,
-						order,
-						type: 'refund' as const,
-						amount: -organizerNetDeduction,
-						status: 'reversed' as const,
-						currency: order.currency || 'USD',
-						availableAt: new Date(),
-						metadata: {
-							refundRequestId: savedRefund.id,
-							isPartialRefund: true,
-							refundAmount,
-							organizerNetDeduction,
-							reconciliationMethod: savedRefund.reconciliationMethod,
-						},
-					};
-					if (existingPartialEntry) {
-						Object.assign(existingPartialEntry, partialPayload);
-						await ledgerRepo.save(existingPartialEntry);
-					} else {
-						await ledgerRepo.save(ledgerRepo.create(partialPayload));
-					}
-
-					// Deduct from the existing pending/available organizer_net entry
-					const existingNetEntry = await ledgerRepo.findOne({
-						where: {
-							order: { id: order.id },
-							type: 'organizer_net',
-						},
-					});
-					if (existingNetEntry && Number(existingNetEntry.amount) > 0) {
-						existingNetEntry.amount = Math.max(0, Math.round((Number(existingNetEntry.amount) - organizerNetDeduction) * 100) / 100);
-						await ledgerRepo.save(existingNetEntry);
-					}
-				}
-			}
+			await this.syncLedgerForRefund(manager, order, savedRefund, {
+				isFullRefund,
+				organizerNetDeduction,
+				ledgerPrefix: 'manual-refund-ledger',
+			});
 
 			return savedRefund;
 		});
@@ -757,6 +713,185 @@ export class RefundsService {
 		);
 
 		return saved;
+	}
+
+	async syncLedgerForRefund(
+		manager: EntityManager,
+		order: TicketOrderEntity,
+		refund: RefundRequestEntity,
+		options: { isFullRefund: boolean; organizerNetDeduction: number; ledgerPrefix: string },
+	) {
+		if (!order.organization) return;
+		const ledgerRepo = manager.getRepository(FinancialLedgerEntryEntity);
+		if (options.isFullRefund) {
+			await ledgerRepo
+				.createQueryBuilder()
+				.update(FinancialLedgerEntryEntity)
+				.set({ status: 'reversed' })
+				.where('"orderId" = :orderId', { orderId: order.id })
+				.andWhere('type = :type', { type: 'organizer_net' })
+				.execute();
+
+			// Remove prior partial refund ledger entries on this order so full reversal is not double-counted
+			await ledgerRepo
+				.createQueryBuilder()
+				.delete()
+				.from(FinancialLedgerEntryEntity)
+				.where('"orderId" = :orderId', { orderId: order.id })
+				.andWhere('type = :type', { type: 'refund' })
+				.andWhere('idempotency_key != :canonicalKey', { canonicalKey: `ticket-order:${order.id}:refund` })
+				.execute();
+
+			const refundLedgerKey = `ticket-order:${order.id}:refund`;
+			const existingRefundEntry = await ledgerRepo.findOne({ where: { idempotencyKey: refundLedgerKey } });
+			const refundPayload = {
+				idempotencyKey: refundLedgerKey,
+				organization: order.organization,
+				event: order.event,
+				order,
+				type: 'refund' as const,
+				amount: -Number(order.organizerNet || 0),
+				status: 'reversed' as const,
+				currency: order.currency || 'USD',
+				availableAt: new Date(),
+				metadata: {
+					refundRequestId: refund.id,
+					isFullRefund: true,
+					reconciliationMethod: refund.reconciliationMethod ?? 'stripe',
+				},
+			};
+			if (existingRefundEntry) {
+				Object.assign(existingRefundEntry, refundPayload);
+				await ledgerRepo.save(existingRefundEntry);
+			} else {
+				await ledgerRepo.save(ledgerRepo.create(refundPayload));
+			}
+			return;
+		}
+
+		const deduction = this.roundMoney(options.organizerNetDeduction);
+		if (deduction <= 0) return;
+
+		const refundLedgerKey = `${options.ledgerPrefix}:${refund.id}`;
+		const existingPartialEntry = await ledgerRepo.findOne({ where: { idempotencyKey: refundLedgerKey } });
+		const partialPayload = {
+			idempotencyKey: refundLedgerKey,
+			organization: order.organization,
+			event: order.event,
+			order,
+			type: 'refund' as const,
+			amount: -deduction,
+			status: 'reversed' as const,
+			currency: order.currency || 'USD',
+			availableAt: new Date(),
+			metadata: {
+				refundRequestId: refund.id,
+				isPartialRefund: true,
+				refundAmount: Number(refund.amount || 0),
+				organizerNetDeduction: deduction,
+				reconciliationMethod: refund.reconciliationMethod ?? 'stripe',
+			},
+		};
+		if (existingPartialEntry) {
+			Object.assign(existingPartialEntry, partialPayload);
+			await ledgerRepo.save(existingPartialEntry);
+		} else {
+			await ledgerRepo.save(ledgerRepo.create(partialPayload));
+		}
+
+		// Deduct from open ('available' / 'pending') organizer_net entries first so paid_out history stays intact
+		const openEntries = await ledgerRepo.find({
+			where: {
+				order: { id: order.id },
+				type: 'organizer_net',
+			},
+			order: { createdAt: 'ASC' },
+		});
+		const deductibleEntries = openEntries.filter(
+			(entry) => ['available', 'pending'].includes(entry.status) && Number(entry.amount) > 0,
+		);
+		let remaining = deduction;
+		for (const netEntry of deductibleEntries) {
+			if (remaining <= 0) break;
+			const currentAmount = this.roundMoney(Number(netEntry.amount || 0));
+			const take = Math.min(currentAmount, remaining);
+			netEntry.amount = this.roundMoney(currentAmount - take);
+			await ledgerRepo.save(netEntry);
+			remaining = this.roundMoney(remaining - take);
+		}
+
+		// If the order's earnings were already paid out, record a negative adjustment against current available balance
+		if (remaining > 0.009) {
+			const clawbackKey = `${options.ledgerPrefix}-clawback:${refund.id}`;
+			const existingClawback = await ledgerRepo.findOne({ where: { idempotencyKey: clawbackKey } });
+			const clawbackPayload = {
+				idempotencyKey: clawbackKey,
+				organization: order.organization,
+				event: order.event,
+				order,
+				type: 'organizer_net' as const,
+				status: 'available' as const,
+				amount: -remaining,
+				currency: order.currency || 'USD',
+				availableAt: new Date(),
+				metadata: {
+					refundRequestId: refund.id,
+					isRefundClawback: true,
+					refundAmount: Number(refund.amount || 0),
+					organizerNetDeduction: remaining,
+				},
+			};
+			if (existingClawback) {
+				Object.assign(existingClawback, clawbackPayload);
+				await ledgerRepo.save(existingClawback);
+			} else {
+				await ledgerRepo.save(ledgerRepo.create(clawbackPayload));
+			}
+		}
+	}
+
+	async syncCompletedRefundOrderAndLedger(refund: RefundRequestEntity) {
+		const order = await this.ticketOrdersRepository.findOne({
+			where: { id: refund.orderId },
+			relations: { organization: true, event: true, tickets: true, items: { ticketType: true } },
+		});
+		if (!order) return;
+
+		const snapshot = refund.policySnapshot as {
+			refundedSubtotal?: number;
+			taxPortion?: number;
+			refundComponents?: { tickets?: number };
+		} | null | undefined;
+		const orderTotal = Number(order.total || 0);
+		const refundAmount = Number(refund.amount || 0);
+		const components = snapshot?.refundComponents;
+		const isFullRefund =
+			(components ? Number(components.tickets || 0) > 0 : false) ||
+			Math.abs(refundAmount - orderTotal) < 0.01;
+		const organizerTaxPortion = order.taxProvider === 'organizer' ? Number(snapshot?.taxPortion || 0) : 0;
+		const fallbackNet = order.feePayer === 'buyer'
+			? Math.min(Number(order.organizerNet || 0), this.roundMoney(refundAmount))
+			: Math.min(Number(order.organizerNet || 0), this.roundMoney(orderTotal > 0 ? Number(order.organizerNet || 0) * (refundAmount / orderTotal) : 0));
+		const organizerNetDeduction = isFullRefund
+			? Number(order.organizerNet || 0)
+			: snapshot?.refundedSubtotal != null
+				? Math.min(Number(order.organizerNet || 0), this.roundMoney(Number(snapshot.refundedSubtotal) + organizerTaxPortion))
+				: fallbackNet;
+
+		await this.refundsRepository.manager.transaction(async (manager) => {
+			if (isFullRefund && order.status !== 'refunded') {
+				await this.markOrderRefunded(order, manager);
+			}
+			await this.syncLedgerForRefund(manager, order, refund, {
+				isFullRefund,
+				organizerNetDeduction,
+				ledgerPrefix: refund.reconciliationMethod === 'stripe' ? 'stripe-refund-ledger' : 'manual-refund-ledger',
+			});
+		});
+	}
+
+	private roundMoney(value: number) {
+		return Math.round((Number(value) || 0) * 100) / 100;
 	}
 
 	private isAdminRole(role: Role) {

@@ -9,6 +9,7 @@ import { PlatformSettingsModule } from '../platform-settings/platform-settings.m
 import { OrganizationMemberEntity } from '../organizations/entities/organization-member.entity';
 import { OrganizationEntity } from '../organizations/entities/organization.entity';
 import { EventEntity } from '../events/entities/event.entity';
+import { RefundRequestEntity } from '../refunds/entities/refund-request.entity';
 import { TicketOrderEntity } from '../ticket-orders/entities/ticket-order.entity';
 import { TicketTypeEntity } from '../events/entities/ticket-type.entity';
 import { OrganizerSalesController } from './organizer-sales.controller';
@@ -30,6 +31,7 @@ import { WithdrawalRequestEntity } from './entities/withdrawal-request.entity';
 			TicketOrderEntity,
 			TicketTypeEntity,
 			WithdrawalRequestEntity,
+			RefundRequestEntity,
 		]),
 	],
 	controllers: [OrganizerSalesController],

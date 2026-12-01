@@ -763,18 +763,25 @@ export class FinancialLedgerService {
 				.orderBy('refund.createdAt', 'ASC')
 				.getMany();
 
+			const partialByOrder = new Map<string, number>();
 			for (const refund of successfulRefunds) {
 				const matchingOrder = paidOrders.find((o) => o.id === refund.orderId);
 				if (!matchingOrder) continue;
 
 				const snapshot = refund.policySnapshot as any;
-				const deductedNet = snapshot?.refundedSubtotal != null
-					? Number(snapshot.refundedSubtotal)
+				const organizerTaxPortion = matchingOrder.taxProvider === 'organizer' ? Number(snapshot?.taxPortion || 0) : 0;
+				const rawDeductedNet = snapshot?.refundedSubtotal != null
+					? Number(snapshot.refundedSubtotal) + (snapshot?.refundComponents ? organizerTaxPortion : 0)
 					: Number(refund.amount || 0);
 
 				const isFullOrderRefund = matchingOrder.status === 'refunded';
+				let deductedNet = this.roundMoney(Math.max(0, rawDeductedNet));
 
 				if (matchingOrder.status === 'paid') {
+					const alreadyDeducted = partialByOrder.get(matchingOrder.id) || 0;
+					const remainingNet = Math.max(0, this.roundMoney(Number(matchingOrder.organizerNet || 0) - alreadyDeducted));
+					deductedNet = Math.min(remainingNet, deductedNet);
+					partialByOrder.set(matchingOrder.id, this.roundMoney(alreadyDeducted + deductedNet));
 					partialRefundsCount++;
 					partialRefundsDeduction += deductedNet;
 				}

@@ -34,18 +34,91 @@ async function runDeployPatches() {
 	await queryRunner.connect();
 
 	try {
-		console.log('[deploy-patch] Running idempotent ledger sync and balance reconciliation for OS Entertainer & Olushegzy...');
+		console.log('[deploy-patch] Running idempotent refund consolidation and balance sync for OS Entertainer & Olushegzy...');
 		await queryRunner.startTransaction();
 
-		// 1. Ensure Liberty Cromwell refund ledger entry exists (if organization exists on this database)
+		// 1. Consolidate Gianni Hill & Liberty Cromwell refunds + ledger entries (if organization exists on this database)
 		await queryRunner.query(`
 			DO $$
 			BEGIN
 				IF EXISTS (SELECT 1 FROM organizations WHERE id = '60887668-bc26-4043-942a-0812d3f84a86') THEN
+					-- 1a. Consolidate Gianni Hill duplicate partial refunds into 1 full refund ($142.39 buyer / -$132.00 organizer net)
+					DELETE FROM refund_requests
+					WHERE id = '998e2f7b-0169-498b-96e3-296e63f1ec38'
+					  AND order_id = 'a77310fb-0d32-4c37-ad8b-a97acce0346a';
+
+					UPDATE refund_requests
+					SET amount = 142.39,
+					    policy_snapshot = '{"method":"stripe","refundType":"full","taxPortion":12,"evidenceUrl":null,"refundAmount":142.39,"refundedFees":10.39,"refundedSubtotal":132,"externalReference":"pm_1USGkDLMkRXz4kJQsutrDb2s, #3378-4720","isExternalReconciliation":true}'::jsonb,
+					    provider_payload = jsonb_set(
+					    	COALESCE(provider_payload, '{}'::jsonb),
+					    	'{externalRefund}',
+					    	COALESCE(provider_payload->'externalRefund', '{}'::jsonb) || '{"amount":142.39,"refundType":"full","mergedPartialRefundId":"998e2f7b-0169-498b-96e3-296e63f1ec38","mergedReferences":["pm_1URFDtLMkRXz4kJQpEWgbsGJ","po_1UcwsSLMkRXz4kJQ3AmoGpUQ","pm_1USGkDLMkRXz4kJQsutrDb2s","#3378-4720"]}'::jsonb
+					    ),
+					    updated_at = NOW()
+					WHERE id = 'c45bf1a0-6f88-4d5c-82a4-37518cf2a454'
+					  AND order_id = 'a77310fb-0d32-4c37-ad8b-a97acce0346a';
+
+					DELETE FROM financial_ledger_entries
+					WHERE idempotency_key = 'manual-refund-ledger:998e2f7b-0169-498b-96e3-296e63f1ec38'
+					   OR ("orderId" = 'a77310fb-0d32-4c37-ad8b-a97acce0346a' AND type = 'refund' AND idempotency_key != 'ticket-order:a77310fb-0d32-4c37-ad8b-a97acce0346a:refund');
+
+					UPDATE financial_ledger_entries
+					SET status = 'reversed',
+					    updated_at = NOW()
+					WHERE "orderId" = 'a77310fb-0d32-4c37-ad8b-a97acce0346a'
+					  AND type = 'organizer_net'
+					  AND status != 'reversed';
+
 					INSERT INTO financial_ledger_entries (
 						id,
 						idempotency_key,
 						"organizationId",
+						"eventId",
+						"orderId",
+						type,
+						status,
+						amount,
+						currency,
+						available_at,
+						metadata,
+						created_at,
+						updated_at
+					)
+					VALUES (
+						gen_random_uuid(),
+						'ticket-order:a77310fb-0d32-4c37-ad8b-a97acce0346a:refund',
+						'60887668-bc26-4043-942a-0812d3f84a86',
+						'5304d164-5a79-479e-b6bd-2dff556daeeb',
+						'a77310fb-0d32-4c37-ad8b-a97acce0346a',
+						'refund',
+						'reversed',
+						-132.00,
+						'USD',
+						NOW(),
+						'{"refundRequestId":"c45bf1a0-6f88-4d5c-82a4-37518cf2a454","isFullRefund":true,"reconciliationMethod":"stripe"}'::jsonb,
+						NOW(),
+						NOW()
+					)
+					ON CONFLICT (idempotency_key) DO UPDATE
+					SET amount = -132.00,
+					    status = 'reversed',
+					    "eventId" = COALESCE(financial_ledger_entries."eventId", '5304d164-5a79-479e-b6bd-2dff556daeeb'),
+					    updated_at = NOW();
+
+					-- 1b. Update Liberty Cromwell partial refund to deduct exact $60.00 ticket price (leaving $6.00 unrefunded organizer tax)
+					UPDATE refund_requests
+					SET amount = 60.00,
+					    policy_snapshot = '{"method":"stripe","refundType":"partial","taxPortion":0,"evidenceUrl":null,"refundAmount":60,"refundedFees":0,"refundedSubtotal":60,"externalReference":"pm_1USGkDLMkRXz4kJQsutrDb2s","isExternalReconciliation":true}'::jsonb,
+					    updated_at = NOW()
+					WHERE id = '2a92a3cc-f4a4-49fd-a2ce-ed8bfad713c5'
+					  AND order_id = '6ead14df-dd08-44d4-9167-d5bfa38cdbca';
+
+					INSERT INTO financial_ledger_entries (
+						id,
+						idempotency_key,
+						"organizationId",
+						"eventId",
 						"orderId",
 						type,
 						status,
@@ -60,32 +133,38 @@ async function runDeployPatches() {
 						gen_random_uuid(),
 						'manual-refund-ledger:2a92a3cc-f4a4-49fd-a2ce-ed8bfad713c5',
 						'60887668-bc26-4043-942a-0812d3f84a86',
+						'5304d164-5a79-479e-b6bd-2dff556daeeb',
 						'6ead14df-dd08-44d4-9167-d5bfa38cdbca',
 						'refund',
 						'reversed',
-						-55.51,
+						-60.00,
 						'USD',
 						NOW(),
-						'{"refundRequestId":"2a92a3cc-f4a4-49fd-a2ce-ed8bfad713c5","customerEmail":"libertycromwell06@gmail.com","refundAmount":60.00,"deductedOrganizerNet":55.51,"reconciliationMethod":"stripe","stripeReference":"pm_1USGkDLMkRXz4kJQsutrDb2s","reason":"Deduct organizer share for manually reconciled external/stripe refund","isManualReconciliationLedgerSync":true}'::jsonb,
+						'{"refundRequestId":"2a92a3cc-f4a4-49fd-a2ce-ed8bfad713c5","customerEmail":"libertycromwell06@gmail.com","refundAmount":60.00,"deductedOrganizerNet":60.00,"reconciliationMethod":"stripe","stripeReference":"pm_1USGkDLMkRXz4kJQsutrDb2s","reason":"Deduct exact ticket price ($60.00) for partial Stripe refund","isManualReconciliationLedgerSync":true}'::jsonb,
 						NOW(),
 						NOW()
 					)
-					ON CONFLICT (idempotency_key) DO NOTHING;
+					ON CONFLICT (idempotency_key) DO UPDATE
+					SET amount = -60.00,
+					    "eventId" = COALESCE(financial_ledger_entries."eventId", '5304d164-5a79-479e-b6bd-2dff556daeeb'),
+					    metadata = EXCLUDED.metadata,
+					    updated_at = NOW();
 				END IF;
 			END $$;
 		`);
 
-		// 2. Adjust Liberty Cromwell pending organizer_net entry to remaining subtotal ($10.49)
-		console.log('[deploy-patch] Checking and adjusting Liberty Cromwell organizer_net entry...');
+		// 2. Adjust Liberty Cromwell organizer_net entry to remaining $6.00 (unrefunded organizer tax)
+		console.log('[deploy-patch] Adjusting Liberty Cromwell organizer_net entry to $6.00...');
 		const updateResult = await queryRunner.query(`
 			UPDATE financial_ledger_entries
-			SET amount = 10.49,
+			SET amount = 6.00,
 			    updated_at = NOW()
 			WHERE (
 				idempotency_key = 'ticket-order:6ead14df-dd08-44d4-9167-d5bfa38cdbca:organizer_net'
 				OR ("orderId" = '6ead14df-dd08-44d4-9167-d5bfa38cdbca' AND type = 'organizer_net')
 			)
-			AND amount > 10.49;
+			AND status IN ('pending', 'available')
+			AND amount > 6.00;
 		`);
 		console.log('[deploy-patch] Updated organizer_net entries count:', updateResult);
 
@@ -186,6 +265,55 @@ async function runDeployPatches() {
 			  AND l.type = 'organizer_net'
 			  AND l.status = 'pending'
 			  AND (COALESCE(e.ends_at, e.starts_at) + INTERVAL '12 hours') <= NOW();
+
+			-- Ensure refunded orders have their organizer_net ledger entries marked reversed and refund entry present
+			UPDATE financial_ledger_entries l
+			SET status = 'reversed',
+			    updated_at = NOW()
+			FROM ticket_orders o
+			WHERE l."orderId" = o.id
+			  AND o.status = 'refunded'
+			  AND l.type = 'organizer_net'
+			  AND l.status IN ('pending', 'available');
+
+			INSERT INTO financial_ledger_entries (
+				id,
+				idempotency_key,
+				"organizationId",
+				"eventId",
+				"orderId",
+				type,
+				status,
+				amount,
+				currency,
+				available_at,
+				metadata,
+				created_at,
+				updated_at
+			)
+			SELECT
+				gen_random_uuid(),
+				'ticket-order:' || o.id || ':refund',
+				o."organizationId",
+				o."eventId",
+				o.id,
+				'refund',
+				'reversed',
+				-COALESCE(o.organizer_net, 0),
+				COALESCE(o.currency, 'USD'),
+				NOW(),
+				'{"backfilledRefundFromOrder":true}'::jsonb,
+				NOW(),
+				NOW()
+			FROM ticket_orders o
+			WHERE o.status = 'refunded'
+			  AND o.organizer_net > 0
+			  AND o."organizationId" IS NOT NULL
+			  AND NOT EXISTS (
+				  SELECT 1 FROM financial_ledger_entries l
+				  WHERE l.idempotency_key = 'ticket-order:' || o.id || ':refund'
+			  )
+			ON CONFLICT (idempotency_key) DO NOTHING;
 
 			-- Align platform settings with 12 hour hold policy and free standard payouts
 			UPDATE platform_settings
