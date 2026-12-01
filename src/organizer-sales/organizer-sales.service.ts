@@ -984,11 +984,16 @@ export class OrganizerSalesService {
 			throw new BadRequestException('Eligible ledger balance is no longer enough to pay this request.');
 		}
 
+		const attemptNumber = Number(request.metadata?.payoutAttempt || 0) + 1;
 		request.status = 'processing';
 		request.reviewedByUserId = user.id;
 		request.reviewedByEmail = user.email;
 		request.reviewedAt = request.reviewedAt ?? new Date();
 		request.sourceEntryIds = entries.map((entry) => entry.id);
+		request.metadata = {
+			...(request.metadata ?? {}),
+			payoutAttempt: attemptNumber,
+		};
 		await this.withdrawalRequestsRepository.save(request);
 
 		if (organization.stripeAccountId.startsWith('acct_mock_')) {
@@ -1015,17 +1020,53 @@ export class OrganizerSalesService {
 		}
 
 		try {
-			const transfer = request.withdrawalType === 'instant'
-				? await this.createStripePayout(organization.stripeAccountId, payoutAmount, currency, organization.id, request.id)
-				: await this.createStripeTransfer(organization.stripeAccountId, payoutAmount, currency, organization.id, request.id);
+			const isInstant = request.withdrawalType === 'instant';
+			const transfer = request.stripeTransferId
+				? { id: request.stripeTransferId }
+				: await this.createStripeTransfer(
+					organization.stripeAccountId,
+					payoutAmount,
+					currency,
+					organization.id,
+					request.id,
+					isInstant ? 'venue_spice_instant_withdrawal_transfer' : 'venue_spice_organizer_withdrawal',
+					attemptNumber,
+				);
+			if (!request.stripeTransferId) {
+				request.stripeTransferId = transfer.id;
+				await this.withdrawalRequestsRepository.save(request);
+			}
+
+			let instantPayoutId: string | null = request.stripePayoutId ?? null;
+			let instantPayoutWarning: string | null = null;
+			if (isInstant && !instantPayoutId) {
+				try {
+					const instantPayout = await this.createStripePayout(
+						organization.stripeAccountId,
+						payoutAmount,
+						currency,
+						organization.id,
+						request.id,
+						attemptNumber,
+					);
+					instantPayoutId = instantPayout.id ?? null;
+				} catch (instantError) {
+					instantPayoutWarning = instantError instanceof Error ? instantError.message : 'Instant payout could not be triggered after transfer; funds were transferred to connected account.';
+					this.logger.warn(`Transfer ${transfer.id} succeeded for withdrawal ${request.id}, but connected instant payout failed: ${instantPayoutWarning}`);
+				}
+			}
+
+			const mode = isInstant && instantPayoutId ? 'stripe_instant_payout' : 'stripe_transfer';
 			const payout = await this.ledgerService.recordPayoutSuccess(
 				organization.id,
 				entries,
 				payoutAmount,
 				currency,
 				{
-					mode: request.withdrawalType === 'instant' ? 'stripe_instant_payout' : 'stripe_transfer',
-					...(request.withdrawalType === 'instant' ? { stripePayoutId: transfer.id } : { stripeTransferId: transfer.id }),
+					mode,
+					stripeTransferId: transfer.id,
+					...(instantPayoutId ? { stripePayoutId: instantPayoutId } : {}),
+					...(instantPayoutWarning ? { instantPayoutWarning } : {}),
 					grossAmount: amount,
 					venueSpiceFee: feeAmount,
 					destination: organization.stripeAccountId,
@@ -1036,11 +1077,17 @@ export class OrganizerSalesService {
 			);
 			request.status = 'paid';
 			request.paidAt = new Date();
-			if (request.withdrawalType === 'instant') request.stripePayoutId = transfer.id;
-			else request.stripeTransferId = transfer.id;
-			request.metadata = { ...(request.metadata ?? {}), payoutId: payout?.id, mode: request.withdrawalType === 'instant' ? 'stripe_instant_payout' : 'stripe_transfer' };
+			request.failedAt = null;
+			request.stripeTransferId = transfer.id;
+			if (instantPayoutId) request.stripePayoutId = instantPayoutId;
+			request.metadata = {
+				...(request.metadata ?? {}),
+				payoutId: payout?.id,
+				mode,
+				...(instantPayoutWarning ? { instantPayoutWarning } : {}),
+			};
 			const saved = await this.withdrawalRequestsRepository.save(request);
-			await this.auditService.log('organizer_withdrawal.paid', user, 'withdrawal_request', saved.id, { amount, currency }, { organizationId: organization.id, stripeTransferId: transfer.id });
+			await this.auditService.log('organizer_withdrawal.paid', user, 'withdrawal_request', saved.id, { amount, currency }, { organizationId: organization.id, stripeTransferId: transfer.id, ...(instantPayoutId ? { stripePayoutId: instantPayoutId } : {}) });
 			await this.notifyOrganizerPayoutPaid(saved);
 			return saved;
 		} catch (error) {
@@ -1110,10 +1157,12 @@ export class OrganizerSalesService {
 		if (alreadyPaid) {
 			throw new BadRequestException('One or more influencer commissions in this request have already been paid.');
 		}
+		const attemptNumber = Number(request.metadata?.payoutAttempt || 0) + 1;
 		request.status = 'processing';
 		request.reviewedByUserId = user.id;
 		request.reviewedByEmail = user.email;
 		request.reviewedAt = request.reviewedAt ?? new Date();
+		request.metadata = { ...(request.metadata ?? {}), payoutAttempt: attemptNumber };
 		await this.withdrawalRequestsRepository.save(request);
 
 		try {
@@ -1127,6 +1176,7 @@ export class OrganizerSalesService {
 					organization.id,
 					request.id,
 					'venue_spice_influencer_withdrawal',
+					attemptNumber,
 				)).id;
 			request.status = 'paid';
 			request.paidAt = new Date();
@@ -1182,6 +1232,8 @@ export class OrganizerSalesService {
 		const payload = await response.json() as {
 			available?: Array<{ amount: number; currency: string; source_types?: Record<string, number> }>;
 			pending?: Array<{ amount: number; currency: string; source_types?: Record<string, number> }>;
+			connect_reserved?: Array<{ amount: number; currency: string; source_types?: Record<string, number> }>;
+			instant_available?: Array<{ amount: number; currency: string; source_types?: Record<string, number> }>;
 			error?: { message?: string };
 		};
 		if (!response.ok) {
@@ -1196,6 +1248,8 @@ export class OrganizerSalesService {
 		return {
 			available: normalize(payload.available),
 			pending: normalize(payload.pending),
+			connectReserved: normalize(payload.connect_reserved),
+			instantAvailable: normalize(payload.instant_available),
 		};
 	}
 
@@ -1408,6 +1462,7 @@ export class OrganizerSalesService {
 		organizationId: string,
 		withdrawalRequestId?: string,
 		source = 'venue_spice_organizer_withdrawal',
+		attemptNumber = 1,
 	) {
 		const secretKey = this.configService.get<string>('STRIPE_SECRET_KEY');
 		if (!secretKey) {
@@ -1426,7 +1481,7 @@ export class OrganizerSalesService {
 			headers: {
 				Authorization: `Bearer ${secretKey}`,
 				'Content-Type': 'application/x-www-form-urlencoded',
-				'Idempotency-Key': `organizer-withdrawal:${withdrawalRequestId || organizationId}:${Math.round(amount * 100)}`,
+				'Idempotency-Key': `organizer-withdrawal:${withdrawalRequestId || organizationId}:attempt-${attemptNumber}:${Math.round(amount * 100)}`,
 			},
 			body: params,
 		});
@@ -1443,6 +1498,7 @@ export class OrganizerSalesService {
 		currency: string,
 		organizationId: string,
 		withdrawalRequestId?: string,
+		attemptNumber = 1,
 	) {
 		const secretKey = this.configService.get<string>('STRIPE_SECRET_KEY');
 		if (!secretKey) throw new BadRequestException('Stripe is not configured on this server.');
@@ -1459,7 +1515,7 @@ export class OrganizerSalesService {
 				Authorization: `Bearer ${secretKey}`,
 				'Content-Type': 'application/x-www-form-urlencoded',
 				'Stripe-Account': accountId,
-				'Idempotency-Key': `instant-withdrawal:${withdrawalRequestId || organizationId}:${Math.round(amount * 100)}`,
+				'Idempotency-Key': `instant-withdrawal:${withdrawalRequestId || organizationId}:attempt-${attemptNumber}:${Math.round(amount * 100)}`,
 			},
 			body: params,
 		});
@@ -1823,8 +1879,11 @@ export class OrganizerSalesService {
 
 	private adminStripeTransferError(message: string) {
 		const lower = message.toLowerCase();
+		if (lower.includes('automatically being paid out') || lower.includes('manual payouts')) {
+			return `Stripe rejected this transfer because automatic bank payouts are locking available funds. Switch to Manual Payouts in Stripe Dashboard (dashboard.stripe.com/account/payouts) and retry. Stripe reason: ${message}`;
+		}
 		if (lower.includes('insufficient funds') || lower.includes('balance is too low')) {
-			return 'Stripe balance is not enough to pay this withdrawal yet. Please fund the Stripe account or wait for pending Stripe balance to become available, then retry payout.';
+			return `Stripe balance is not enough to pay this withdrawal yet. Wait for pending card balance to settle or fund your Stripe account, then retry. Stripe reason: ${message}`;
 		}
 		return message || 'Stripe transfer failed. Please review the payout and try again.';
 	}
