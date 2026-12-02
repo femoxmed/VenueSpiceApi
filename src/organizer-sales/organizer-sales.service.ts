@@ -976,7 +976,7 @@ export class OrganizerSalesService {
 		}
 		const entries = await this.ledgerService.prepareWithdrawableEntries(
 			organization.id,
-			payoutAmount,
+			amount,
 			request.sourceEntryIds ?? undefined,
 			{ allowPending: request.withdrawalType !== 'normal', eventId: request.event?.id },
 		);
@@ -1060,7 +1060,7 @@ export class OrganizerSalesService {
 			const payout = await this.ledgerService.recordPayoutSuccess(
 				organization.id,
 				entries,
-				payoutAmount,
+				amount,
 				currency,
 				{
 					mode,
@@ -1068,6 +1068,7 @@ export class OrganizerSalesService {
 					...(instantPayoutId ? { stripePayoutId: instantPayoutId } : {}),
 					...(instantPayoutWarning ? { instantPayoutWarning } : {}),
 					grossAmount: amount,
+					actualTransferAmount: payoutAmount,
 					venueSpiceFee: feeAmount,
 					destination: organization.stripeAccountId,
 					stripePayload: transfer,
@@ -1088,7 +1089,9 @@ export class OrganizerSalesService {
 			};
 			const saved = await this.withdrawalRequestsRepository.save(request);
 			await this.auditService.log('organizer_withdrawal.paid', user, 'withdrawal_request', saved.id, { amount, currency }, { organizationId: organization.id, stripeTransferId: transfer.id, ...(instantPayoutId ? { stripePayoutId: instantPayoutId } : {}) });
-			await this.notifyOrganizerPayoutPaid(saved);
+			void this.notifyOrganizerPayoutPaid(saved).catch((notifyError) =>
+				this.logger.warn(`Payout email notification failed for ${saved.id}: ${notifyError instanceof Error ? notifyError.message : String(notifyError)}`),
+			);
 			return saved;
 		} catch (error) {
 			const stripeMessage = error instanceof Error ? error.message : 'Stripe transfer failed.';
@@ -1136,6 +1139,271 @@ export class OrganizerSalesService {
 			});
 			throw new BadRequestException(adminMessage);
 		}
+	}
+
+	async markWithdrawalRequestPaid(
+		id: string,
+		user: SalesUser,
+		payload?: { reference?: string; method?: string; note?: string; amountPaid?: number },
+	) {
+		const request = await this.findWithdrawalRequest(id);
+		if (!['pending_review', 'approved', 'failed'].includes(request.status)) {
+			throw new BadRequestException('Only pending, approved, or failed withdrawal requests can be marked paid.');
+		}
+		const organization = request.organization;
+		if (!organization) {
+			throw new NotFoundException('Organization not found for this withdrawal request.');
+		}
+
+		const now = new Date();
+		const method = payload?.method?.trim() || 'stripe_manual';
+		const reference = payload?.reference?.trim() || '';
+		const note = payload?.note?.trim() || '';
+		const currency = request.currency || 'USD';
+		const grossClaimAmount = this.roundMoney(Number(request.amount || 0));
+		const defaultNet = this.roundMoney(Number(request.netAmount ?? (grossClaimAmount - Number(request.feeAmount || 0))));
+		const requestedPaid = payload?.amountPaid != null && Number.isFinite(Number(payload.amountPaid)) && Number(payload.amountPaid) > 0
+			? this.roundMoney(Number(payload.amountPaid))
+			: defaultNet;
+		const retainedFee = Math.max(0, this.roundMoney(grossClaimAmount - requestedPaid));
+		const ledgerClaimAmount = Math.max(grossClaimAmount, requestedPaid);
+
+		if (request.metadata?.beneficiaryType === 'influencer') {
+			request.status = 'paid';
+			request.paidAt = now;
+			request.failedAt = null;
+			request.reviewedByUserId = user.id;
+			request.reviewedByEmail = user.email;
+			request.reviewedAt = request.reviewedAt ?? now;
+			if (reference.startsWith('tr_')) request.stripeTransferId = reference;
+			if (reference.startsWith('po_')) request.stripePayoutId = reference;
+			request.adminNote = note || (reference ? `Paid manually (${method}: ${reference})` : `Paid manually (${method})`);
+			request.metadata = {
+				...(request.metadata ?? {}),
+				mode: 'manual_external_transfer',
+				manualMethod: method,
+				manualReference: reference || null,
+				manualNote: note || null,
+				actualTransferAmount: requestedPaid,
+				recordedByUserId: user.id,
+				recordedByEmail: user.email,
+				recordedAt: now.toISOString(),
+			};
+			const saved = await this.withdrawalRequestsRepository.save(request);
+			await this.auditService.log('influencer_withdrawal.marked_paid', user, 'withdrawal_request', saved.id, { amount: requestedPaid, currency, method, reference: reference || null }, { organizationId: organization.id });
+			void this.notifyOrganizerPayoutPaid(saved).catch((notifyError) =>
+				this.logger.warn(`Influencer manual payout notification failed for ${saved.id}: ${notifyError instanceof Error ? notifyError.message : String(notifyError)}`),
+			);
+			return saved;
+		}
+
+		const entries = await this.ledgerService.prepareWithdrawableEntries(
+			organization.id,
+			ledgerClaimAmount,
+			request.sourceEntryIds ?? undefined,
+			{ allowPending: true, eventId: request.event?.id },
+		);
+		if (!entries.length) {
+			const currentBalance = await this.ledgerService.getBalance(organization.id, { synchronize: false, eventId: request.event?.id });
+			throw new BadRequestException(
+				`Eligible ledger balance (${this.formatMoney(Number(currentBalance.available || 0) + Number(currentBalance.pending || 0), currency)}) is not enough to settle ${this.formatMoney(ledgerClaimAmount, currency)}.`,
+			);
+		}
+
+		const payout = await this.ledgerService.recordPayoutSuccess(
+			organization.id,
+			entries,
+			ledgerClaimAmount,
+			currency,
+			{
+				mode: 'manual_external_transfer',
+				manualMethod: method,
+				manualReference: reference || null,
+				manualNote: note || null,
+				grossAmount: grossClaimAmount,
+				actualTransferAmount: requestedPaid,
+				venueSpiceFee: retainedFee,
+				destination: organization.stripeAccountId || null,
+				withdrawalRequestId: request.id,
+				recordedByUserId: user.id,
+				recordedByEmail: user.email,
+			},
+			user,
+		);
+
+		request.status = 'paid';
+		request.paidAt = now;
+		request.failedAt = null;
+		request.reviewedByUserId = user.id;
+		request.reviewedByEmail = user.email;
+		request.reviewedAt = request.reviewedAt ?? now;
+		request.netAmount = requestedPaid;
+		request.feeAmount = retainedFee;
+		request.sourceEntryIds = entries.map((entry) => entry.id);
+		if (reference.startsWith('tr_')) request.stripeTransferId = reference;
+		if (reference.startsWith('po_')) request.stripePayoutId = reference;
+		request.adminNote = note || (reference ? `Paid manually (${method}: ${reference})` : `Paid manually (${method})`);
+		request.metadata = {
+			...(request.metadata ?? {}),
+			payoutId: payout?.id,
+			mode: 'manual_external_transfer',
+			manualMethod: method,
+			manualReference: reference || null,
+			manualNote: note || null,
+			actualTransferAmount: requestedPaid,
+			venueSpiceFee: retainedFee,
+			recordedByUserId: user.id,
+			recordedByEmail: user.email,
+			recordedAt: now.toISOString(),
+		};
+		const saved = await this.withdrawalRequestsRepository.save(request);
+		await this.auditService.log(
+			'organizer_withdrawal.marked_paid',
+			user,
+			'withdrawal_request',
+			saved.id,
+			{ grossAmount: grossClaimAmount, amountPaid: requestedPaid, feeRetained: retainedFee, currency, method, reference: reference || null },
+			{ organizationId: organization.id, eventId: request.event?.id || null },
+		);
+		void this.notifyOrganizerPayoutPaid(saved).catch((notifyError) =>
+			this.logger.warn(`Manual payout notification failed for ${saved.id}: ${notifyError instanceof Error ? notifyError.message : String(notifyError)}`),
+		);
+		return saved;
+	}
+
+	async recordAdminManualTransfer(
+		user: SalesUser,
+		payload: {
+			organizationId: string;
+			eventId?: string;
+			amount: number;
+			method?: string;
+			reference?: string;
+			note?: string;
+			allowPending?: boolean;
+		},
+	) {
+		const organizationId = payload?.organizationId?.trim();
+		if (!organizationId) {
+			throw new BadRequestException('Organization is required.');
+		}
+		const organization = await this.organizationsRepository.findOne({ where: { id: organizationId } });
+		if (!organization) {
+			throw new NotFoundException('Organization not found.');
+		}
+		let event: EventEntity | null = null;
+		if (payload?.eventId?.trim()) {
+			event = await this.eventsRepository.findOne({
+				where: { id: payload.eventId.trim(), organization: { id: organization.id } },
+			});
+			if (!event) {
+				throw new BadRequestException('Selected event was not found for this organization.');
+			}
+		}
+
+		const amount = this.roundMoney(Number(payload?.amount || 0));
+		if (!Number.isFinite(amount) || amount <= 0) {
+			throw new BadRequestException('Transfer amount must be greater than zero.');
+		}
+
+		const allowPending = payload?.allowPending !== false;
+		const balanceBefore = await this.ledgerService.getBalance(organization.id, { synchronize: true, eventId: event?.id });
+		const currency = balanceBefore.currency || 'USD';
+		const entries = await this.ledgerService.prepareWithdrawableEntries(
+			organization.id,
+			amount,
+			undefined,
+			{ allowPending, eventId: event?.id },
+		);
+		if (!entries.length) {
+			const eligible = this.roundMoney(Number(balanceBefore.available || 0) + (allowPending ? Number(balanceBefore.pending || 0) : 0));
+			throw new BadRequestException(
+				`Eligible balance (${this.formatMoney(eligible, currency)}) is not enough to record a ${this.formatMoney(amount, currency)} manual transfer.`,
+			);
+		}
+
+		const now = new Date();
+		const method = payload?.method?.trim() || 'stripe_manual';
+		const reference = payload?.reference?.trim() || '';
+		const note = payload?.note?.trim() || '';
+		const ownerEmail = organization.contactEmail || (await this.getOrganizationOwnerEmail(organization));
+
+		const request = await this.withdrawalRequestsRepository.save(
+			this.withdrawalRequestsRepository.create({
+				organization,
+				event,
+				status: 'paid',
+				amount,
+				withdrawalType: 'normal',
+				feePercent: 0,
+				feeAmount: 0,
+				netAmount: amount,
+				feeSnapshot: { source: 'manual_external_transfer', capturedAt: now.toISOString(), feePercent: 0 },
+				currency,
+				availableBalanceSnapshot: this.roundMoney(Number(balanceBefore.available || 0) + Number(balanceBefore.pending || 0)),
+				stripeAccountId: organization.stripeAccountId || null,
+				requestedByUserId: organization.ownerUserId || user.id,
+				requestedByEmail: ownerEmail || user.email,
+				reviewedByUserId: user.id,
+				reviewedByEmail: user.email,
+				reviewedAt: now,
+				paidAt: now,
+				stripeTransferId: reference.startsWith('tr_') ? reference : null,
+				stripePayoutId: reference.startsWith('po_') ? reference : null,
+				adminNote: note || (reference ? `Manual transfer (${method}: ${reference})` : `Manual transfer recorded (${method})`),
+				sourceEntryIds: entries.map((entry) => entry.id),
+				metadata: {
+					mode: 'manual_external_transfer',
+					isStandaloneManualTransfer: true,
+					manualMethod: method,
+					manualReference: reference || null,
+					note: note || null,
+					eventId: event?.id || null,
+					eventTitle: event?.title || null,
+					recordedByUserId: user.id,
+					recordedByEmail: user.email,
+					recordedAt: now.toISOString(),
+				},
+			}),
+		);
+
+		const payout = await this.ledgerService.recordPayoutSuccess(
+			organization.id,
+			entries,
+			amount,
+			currency,
+			{
+				mode: 'manual_external_transfer',
+				isStandaloneManualTransfer: true,
+				manualMethod: method,
+				manualReference: reference || null,
+				manualNote: note || null,
+				destination: organization.stripeAccountId || null,
+				withdrawalRequestId: request.id,
+				recordedByUserId: user.id,
+				recordedByEmail: user.email,
+			},
+			user,
+		);
+
+		request.metadata = {
+			...(request.metadata ?? {}),
+			payoutId: payout?.id,
+		};
+		const saved = await this.withdrawalRequestsRepository.save(request);
+
+		await this.auditService.log(
+			'organizer_withdrawal.manual_transfer_recorded',
+			user,
+			'withdrawal_request',
+			saved.id,
+			{ amount, currency, method, reference: reference || null, isStandaloneManualTransfer: true },
+			{ organizationId: organization.id, eventId: event?.id || null, payoutId: payout?.id || null },
+		);
+		void this.notifyOrganizerPayoutPaid(saved).catch((notifyError) =>
+			this.logger.warn(`Standalone manual transfer notification failed for ${saved.id}: ${notifyError instanceof Error ? notifyError.message : String(notifyError)}`),
+		);
+		return saved;
 	}
 
 	private async payInfluencerWithdrawalRequest(

@@ -209,6 +209,33 @@ export class OrganizerSalesController {
 		return this.organizerSalesService.payWithdrawalRequest(id, req.user);
 	}
 
+	@Post('admin/withdrawal-requests/:id/mark-paid')
+	@Roles(Role.SUPER_ADMIN, Role.PLATFORM_ADMIN, Role.ADMIN)
+	markWithdrawalRequestPaid(
+		@Param('id') id: string,
+		@Body() body: { reference?: string; method?: string; note?: string; amountPaid?: number },
+		@Req() req: { user: { id: string; email?: string; role: Role } },
+	) {
+		return this.organizerSalesService.markWithdrawalRequestPaid(id, req.user, body);
+	}
+
+	@Post('admin/manual-transfers')
+	@Roles(Role.SUPER_ADMIN, Role.PLATFORM_ADMIN, Role.ADMIN)
+	recordAdminManualTransfer(
+		@Body() body: {
+			organizationId: string;
+			eventId?: string;
+			amount: number;
+			method?: string;
+			reference?: string;
+			note?: string;
+			allowPending?: boolean;
+		},
+		@Req() req: { user: { id: string; email?: string; role: Role } },
+	) {
+		return this.organizerSalesService.recordAdminManualTransfer(req.user, body);
+	}
+
 	@Get('admin/organizations/:id/reconciliation')
 	@Roles(Role.SUPER_ADMIN, Role.PLATFORM_ADMIN, Role.ADMIN)
 	inspectOrganizationReconciliation(@Param('id') id: string) {
