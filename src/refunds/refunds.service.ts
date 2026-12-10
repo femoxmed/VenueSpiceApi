@@ -552,6 +552,46 @@ export class RefundsService {
 		}
 	}
 
+
+	async correctRefundTaxAllocation(refundId: string, dto: import('./dto/correct-refund-tax-allocation.dto').CorrectRefundTaxAllocationDto, actor: { id: string; role: Role; email?: string }) {
+		this.assertPlatformAdmin(actor);
+		const refund = await this.refundsRepository.findOne({ where: { id: refundId }, relations: { order: true } });
+		if (!refund) throw new NotFoundException('Refund request not found');
+		if (!['succeeded', 'manually_reconciled'].includes(refund.status) || !refund.completedAt) {
+			throw new BadRequestException('Only completed refunds can have a tax allocation corrected.');
+		}
+		const taxPortion = Number(dto.taxPortion);
+		const refundAmount = Number(refund.amount || 0);
+		const orderTax = Number(refund.order?.tax || 0);
+		if (!Number.isFinite(taxPortion) || taxPortion < 0 || taxPortion > refundAmount || taxPortion > orderTax) {
+			throw new BadRequestException('Tax portion must be between zero and the refund amount and no greater than the order tax.');
+		}
+
+		const completed = await this.refundsRepository.find({ where: { orderId: refund.orderId } });
+		const alreadyKnown = completed.filter((item) => item.id !== refund.id && ['succeeded', 'manually_reconciled'].includes(item.status)).reduce((sum, item) => {
+			const snapshot = item.policySnapshot as { taxPortion?: number | null; taxPortionKnown?: boolean; isExternalReconciliation?: boolean; taxAllocationCorrection?: { taxPortion?: number } } | null | undefined;
+			const correction = snapshot?.taxAllocationCorrection?.taxPortion;
+			const known = correction != null || (snapshot?.taxPortionKnown ?? (snapshot?.isExternalReconciliation !== true && item.reconciliationMethod !== 'external' && snapshot?.taxPortion != null));
+			return known ? sum + Number(correction ?? snapshot?.taxPortion ?? 0) : sum;
+		}, 0);
+		if (alreadyKnown + taxPortion > orderTax + 0.01) {
+			throw new BadRequestException('Tax portions recorded for this order cannot exceed the original order tax.');
+		}
+
+		const snapshot = (refund.policySnapshot || {}) as Record<string, unknown>;
+		const previousTaxPortion = (snapshot.taxAllocationCorrection as { taxPortion?: number } | undefined)?.taxPortion
+			?? (snapshot.taxPortionKnown === true ? Number(snapshot.taxPortion || 0) : null);
+		const correctedAt = new Date();
+		refund.policySnapshot = {
+			...snapshot,
+			taxAllocationCorrection: { taxPortion, correctedAt: correctedAt.toISOString(), correctedById: actor.id, note: dto.note.trim() },
+		} as any;
+		const saved = await this.refundsRepository.save(refund);
+		await this.auditService.log('refund.tax_allocation_corrected', actor, 'refund_request', refund.id,
+			{ previousTaxPortion, taxPortion }, { orderId: refund.orderId, note: dto.note.trim() });
+		return saved;
+	}
+
 	async recordExternalRefund(dto: import('./dto/record-external-refund.dto').RecordExternalRefundDto, actor: { id: string; role: Role; email?: string }) {
 		this.assertPlatformAdmin(actor);
 		const orderId = dto.orderId;
@@ -572,6 +612,10 @@ export class RefundsService {
 			throw new BadRequestException(`Cannot refund order with status "${order.status}". Only paid orders can be refunded.`);
 		}
 
+		if (dto.taxPortion !== undefined && (!Number.isFinite(dto.taxPortion) || dto.taxPortion < 0 || dto.taxPortion > refundAmount || dto.taxPortion > Number(order.tax || 0))) {
+			throw new BadRequestException('Tax portion must be between zero and the refund amount and no greater than the order tax.');
+		}
+
 		const orderTotal = Number(order.total || 0);
 		const existingRefunds = await this.refundsRepository.find({
 			where: { orderId },
@@ -579,6 +623,17 @@ export class RefundsService {
 		const completedExistingRefunds = existingRefunds.filter((r) =>
 			['succeeded', 'manually_reconciled'].includes(r.status),
 		);
+		if (dto.taxPortion !== undefined) {
+			const knownTaxAlreadyRefunded = completedExistingRefunds.reduce((sum, refund) => {
+				const snapshot = refund.policySnapshot as { taxPortion?: number | null; taxPortionKnown?: boolean; isExternalReconciliation?: boolean; taxAllocationCorrection?: { taxPortion?: number } } | null | undefined;
+				const correction = snapshot?.taxAllocationCorrection?.taxPortion;
+				const known = correction != null || (snapshot?.taxPortionKnown ?? (snapshot?.isExternalReconciliation !== true && refund.reconciliationMethod !== 'external' && snapshot?.taxPortion != null));
+				return known ? sum + Number(correction ?? snapshot?.taxPortion ?? 0) : sum;
+			}, 0);
+			if (knownTaxAlreadyRefunded + dto.taxPortion > Number(order.tax || 0) + 0.01) {
+				throw new BadRequestException('Tax portions recorded for this order cannot exceed the original order tax.');
+			}
+		}
 		const alreadyRefunded = completedExistingRefunds.reduce(
 			(sum, r) => sum + Number(r.amount || 0),
 			0,
@@ -621,7 +676,8 @@ export class RefundsService {
 			refundAmount,
 			refundedSubtotal: organizerNetDeduction,
 			refundedFees: Math.max(0, this.roundMoney(refundAmount - organizerNetDeduction)),
-			taxPortion: 0,
+			taxPortion: dto.taxPortion ?? null,
+			taxPortionKnown: dto.taxPortion !== undefined,
 			isExternalReconciliation: true,
 			refundType: isFullRefund ? 'full' : dto.refundType,
 			method: dto.method || 'stripe',
@@ -708,6 +764,8 @@ export class RefundsService {
 				organizationId: order.organization?.id,
 				stripeRefundId: dto.stripeRefundId,
 				refundType: dto.refundType,
+				taxPortion: dto.taxPortion ?? null,
+				taxPortionKnown: dto.taxPortion !== undefined,
 				evidenceUrl: dto.evidenceUrl,
 			},
 		);

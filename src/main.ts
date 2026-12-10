@@ -54,6 +54,11 @@ async function bootstrap() {
 
 	// Serve uploads statically - MUST BE BEFORE GLOBAL API PREFIX
 	app.use('/uploads', express.static(join(process.cwd(), 'uploads')));
+	// Elastic Beanstalk's default target-group health check requests GET /.
+	app.use((req: Request, res: Response, next: NextFunction) => {
+		if (req.method === 'GET' && req.path === '/') return res.status(200).json({ success: true, message: 'API is running' });
+		next();
+	});
 
 	// Global validation
 	app.useGlobalPipes(

@@ -44,7 +44,8 @@ export class AnalyticsService {
     const scope = query.scope || 'all';
     const rows = await this.db.query(`
       WITH orders AS (
-        SELECT t.id, t.paid_at, t.currency, t.tax, t.subtotal, t.total, t."eventId", t."organizationId",
+        SELECT t.id, t.paid_at, UPPER(COALESCE(t.currency, 'USD')) AS currency,
+          t.tax, t.subtotal AS sales_subtotal, t.total, t."eventId", t."organizationId",
           COALESCE(t.tax_provider, 'none') AS tax_provider,
           COALESCE(t.tax_responsibility_snapshot, CASE WHEN t.tax_provider='organizer' THEN 'organizer' ELSE 'venue_spice' END) AS responsibility,
           e.title AS event_name, e.state, o.name AS organization_name
@@ -53,23 +54,62 @@ export class AnalyticsService {
           AND ($3::uuid IS NULL OR t."organizationId"=$3) AND ($4::uuid IS NULL OR t."eventId"=$4)
           AND ($5::text IS NULL OR e.state=$5)
       ), refunds AS (
-        SELECT r.order_id, COALESCE(SUM(CASE WHEN r.status IN ('succeeded','manually_reconciled') THEN COALESCE((r.policy_snapshot->>'taxPortion')::numeric,0) ELSE 0 END),0) AS tax_refunded
-        FROM refund_requests r JOIN orders x ON x.id=r.order_id
-        WHERE r.completed_at >= $1 AND r.completed_at < $2 GROUP BY r.order_id
+        SELECT r.order_id,
+          SUM(CASE WHEN
+            CASE
+              WHEN r.policy_snapshot->'taxAllocationCorrection'->>'taxPortion' IS NOT NULL THEN true
+              WHEN r.policy_snapshot ? 'taxPortionKnown'
+                THEN COALESCE(r.policy_snapshot->>'taxPortionKnown'='true', false) AND r.policy_snapshot->>'taxPortion' IS NOT NULL
+              WHEN COALESCE(r.policy_snapshot->>'isExternalReconciliation'='true', false) OR r.reconciliation_method='external' THEN false
+              ELSE r.policy_snapshot->>'taxPortion' IS NOT NULL
+            END
+            THEN COALESCE(NULLIF(r.policy_snapshot->'taxAllocationCorrection'->>'taxPortion','')::numeric, NULLIF(r.policy_snapshot->>'taxPortion','')::numeric,0) ELSE 0 END) AS tax_refunded,
+          BOOL_OR(NOT CASE
+            WHEN r.policy_snapshot->'taxAllocationCorrection'->>'taxPortion' IS NOT NULL THEN true
+            WHEN r.policy_snapshot ? 'taxPortionKnown'
+              THEN COALESCE(r.policy_snapshot->>'taxPortionKnown'='true', false) AND r.policy_snapshot->>'taxPortion' IS NOT NULL
+            WHEN COALESCE(r.policy_snapshot->>'isExternalReconciliation'='true', false) OR r.reconciliation_method='external' THEN false
+            ELSE r.policy_snapshot->>'taxPortion' IS NOT NULL
+          END) AS refund_tax_incomplete
+        FROM refund_requests r JOIN orders x ON x.id::text=r.order_id
+        WHERE r.status IN ('succeeded','manually_reconciled') AND r.completed_at IS NOT NULL
+        GROUP BY r.order_id
       )
       SELECT x.*, COALESCE(y.tax_refunded,0) AS tax_refunded,
-        (x.tax - COALESCE(y.tax_refunded,0)) AS net_tax,
+        COALESCE(y.refund_tax_incomplete,false) AS refund_tax_incomplete,
+        CASE WHEN COALESCE(y.refund_tax_incomplete,false) THEN NULL
+          ELSE (x.tax - COALESCE(y.tax_refunded,0)) END AS net_tax,
         CASE WHEN x.responsibility IN ('organizer','organizer_manual') THEN 'organizer' ELSE 'venue_spice' END AS collector
-      FROM orders x LEFT JOIN refunds y ON y.order_id=x.id
+      FROM orders x LEFT JOIN refunds y ON y.order_id=x.id::text
       WHERE ($6::text='all' OR ($6='organizer' AND x.responsibility IN ('organizer','organizer_manual')) OR ($6='venue_spice' AND x.responsibility NOT IN ('organizer','organizer_manual')))
       ORDER BY x.paid_at DESC`, [start, end, query.organizationId || null, query.eventId || null, query.state || null, scope]);
-    const money = (key: string) => rows.reduce((s: number, r: any) => s + Number(r[key] || 0), 0);
-    const totals = [{ bucket: 'Total', currency: 'USD', taxableSales: money('subtotal'), taxCollected: money('tax'), taxRefunded: money('tax_refunded'), netTaxObligation: money('net_tax'), orders: rows.length }];
+    const sumMoney = (items: any[], key: string) =>
+      items.reduce((sum, row) => sum + Math.round(Number(row[key] || 0) * 100), 0) / 100;
+    const rowsByCurrency = new Map<string, any[]>();
+    for (const row of rows) {
+      const currency = String(row.currency || 'USD').toUpperCase();
+      row.currency = currency;
+      if (!rowsByCurrency.has(currency)) rowsByCurrency.set(currency, []);
+      rowsByCurrency.get(currency)!.push(row);
+    }
+    const totals = [...rowsByCurrency.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([currency, currencyRows]) => {
+      const refundTaxIncomplete = currencyRows.some((row) => row.refund_tax_incomplete);
+      return {
+        bucket: 'Total', currency,
+        salesSubtotal: sumMoney(currencyRows, 'sales_subtotal'),
+        taxCollected: sumMoney(currencyRows, 'tax'),
+        taxRefunded: sumMoney(currencyRows, 'tax_refunded'),
+        refundTaxIncomplete,
+        incompleteRefundTaxOrders: currencyRows.filter((row) => row.refund_tax_incomplete).length,
+        netTaxObligation: refundTaxIncomplete ? null : sumMoney(currencyRows, 'net_tax'),
+        orders: currencyRows.length,
+      };
+    });
     return { report: 'tax', timezone: 'UTC', start: query.start, end: query.end, generatedAt: new Date().toISOString(), scope, state: query.state || null, organizationId: query.organizationId || null, eventId: query.eventId || null,
-      definition: 'Operational tax collection report by paid order. Net tax obligation subtracts tax portions from completed or manually reconciled refunds; confirm filing requirements with your tax professional.',
-      columns: [{key:'taxableSales',label:'Taxable sales'}, {key:'taxCollected',label:'Tax collected'}, {key:'taxRefunded',label:'Tax refunded'}, {key:'netTaxObligation',label:'Net tax obligation'}, {key:'orders',label:'Orders'}],
+      definition: 'Operational tax report grouped by order payment date. It includes all completed refunds linked to orders in the selected period, even when the refund completed later. Tax refunded shows recorded tax allocations; unallocated manual refund tax is flagged and makes net tax obligation unknown for that currency. Confirm filing requirements with your tax professional.',
+      columns: [{key:'salesSubtotal',label:'Sales subtotal'}, {key:'taxCollected',label:'Tax collected'}, {key:'taxRefunded',label:'Tax refunded (known)'}, {key:'refundTaxIncomplete',label:'Refund tax allocation incomplete'}, {key:'netTaxObligation',label:'Net tax obligation'}, {key:'orders',label:'Orders'}],
       dimensions: [{key:'state',label:'State'}, {key:'collector',label:'Collector'}, {key:'event_name',label:'Event'}, {key:'organization_name',label:'Organizer'}],
-      rows: rows.map((r:any) => ({ bucket: new Date(r.paid_at).toISOString().slice(0,10), currency: r.currency, state: r.state || 'Unknown', collector: r.collector, event_name: r.event_name, organization_name: r.organization_name, taxableSales: Number(r.subtotal||0), taxCollected: Number(r.tax||0), taxRefunded: Number(r.tax_refunded||0), netTaxObligation: Number(r.net_tax||0), orders: 1 })), totals, previousRows: [], previousTotals: [], breakdown: [], previousBreakdown: [] };
+      rows: rows.map((r:any) => ({ bucket: new Date(r.paid_at).toISOString().slice(0,10), currency: r.currency, state: r.state || 'Unknown', collector: r.collector, event_name: r.event_name, organization_name: r.organization_name, salesSubtotal: Number(r.sales_subtotal||0), taxCollected: Number(r.tax||0), taxRefunded: Number(r.tax_refunded||0), refundTaxIncomplete: Boolean(r.refund_tax_incomplete), netTaxObligation: r.net_tax == null ? null : Number(r.net_tax), orders: 1 })), totals, previousRows: [], previousTotals: [], breakdown: [], previousBreakdown: [] };
   }
 
   async authorize(report: ReportName, query: ReportQueryDto, user: Viewer) {

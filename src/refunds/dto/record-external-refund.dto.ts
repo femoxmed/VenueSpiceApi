@@ -17,6 +17,11 @@ export class RecordExternalRefundDto {
 	organizerNetDeduction?: number;
 
 	@IsOptional()
+	@IsNumber({ maxDecimalPlaces: 2 })
+	@Min(0)
+	taxPortion?: number;
+
+	@IsOptional()
 	@IsString()
 	@MaxLength(100)
 	stripeRefundId?: string;
