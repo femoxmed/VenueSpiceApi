@@ -47,7 +47,7 @@ export class AnalyticsService {
         SELECT t.id, t.paid_at, t.currency, t.tax, t.subtotal, t.total, t."eventId", t."organizationId",
           COALESCE(t.tax_provider, 'none') AS tax_provider,
           COALESCE(t.tax_responsibility_snapshot, CASE WHEN t.tax_provider='organizer' THEN 'organizer' ELSE 'venue_spice' END) AS responsibility,
-          e.name AS event_name, e.state, o.name AS organization_name
+          e.title AS event_name, e.state, o.name AS organization_name
         FROM ticket_orders t JOIN events e ON e.id=t."eventId" JOIN organizations o ON o.id=t."organizationId"
         WHERE t.paid_at >= $1 AND t.paid_at < $2 AND t.status IN ('paid','refunded')
           AND ($3::uuid IS NULL OR t."organizationId"=$3) AND ($4::uuid IS NULL OR t."eventId"=$4)
