@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 import { Role } from '../common/enums/role.enum';
 import { ReportQueryDto } from './dto/report-query.dto';
 import { REPORTS, ReportName, reportPeriod } from './report-utils';
+import { TaxReportQueryDto } from './dto/tax-report-query.dto';
 
 type Viewer = { id: string; role: Role };
 type ReportColumn = { key: string; label: string; unit?: 'percent' | 'seconds' | 'decimal'; nullable?: boolean };
@@ -34,6 +35,42 @@ const definitions: Record<ReportName, string> = {
 @Injectable()
 export class AnalyticsService {
   constructor(private readonly db: DataSource) {}
+
+  async taxReport(query: TaxReportQueryDto, user: Viewer) {
+    if (![Role.ADMIN, Role.SUPER_ADMIN, Role.PLATFORM_ADMIN].includes(user.role)) throw new ForbiddenException('Tax reports are administrator-only');
+    const start = new Date(`${query.start}T00:00:00.000Z`);
+    const end = new Date(`${query.end}T00:00:00.000Z`); end.setUTCDate(end.getUTCDate() + 1);
+    if (!Number.isFinite(start.getTime()) || end <= start || end.getTime() - start.getTime() > 366 * 86400000) throw new BadRequestException('Choose a reporting period of 1–366 days');
+    const scope = query.scope || 'all';
+    const rows = await this.db.query(`
+      WITH orders AS (
+        SELECT t.id, t.paid_at, t.currency, t.tax, t.subtotal, t.total, t."eventId", t."organizationId",
+          COALESCE(t.tax_provider, 'none') AS tax_provider,
+          COALESCE(t.tax_responsibility_snapshot, CASE WHEN t.tax_provider='organizer' THEN 'organizer' ELSE 'venue_spice' END) AS responsibility,
+          e.name AS event_name, e.state, o.name AS organization_name
+        FROM ticket_orders t JOIN events e ON e.id=t."eventId" JOIN organizations o ON o.id=t."organizationId"
+        WHERE t.paid_at >= $1 AND t.paid_at < $2 AND t.status IN ('paid','refunded')
+          AND ($3::uuid IS NULL OR t."organizationId"=$3) AND ($4::uuid IS NULL OR t."eventId"=$4)
+          AND ($5::text IS NULL OR e.state=$5)
+      ), refunds AS (
+        SELECT r.order_id, COALESCE(SUM(CASE WHEN r.status IN ('succeeded','manually_reconciled') THEN COALESCE((r.policy_snapshot->>'taxPortion')::numeric,0) ELSE 0 END),0) AS tax_refunded
+        FROM refund_requests r JOIN orders x ON x.id=r.order_id
+        WHERE r.completed_at >= $1 AND r.completed_at < $2 GROUP BY r.order_id
+      )
+      SELECT x.*, COALESCE(y.tax_refunded,0) AS tax_refunded,
+        (x.tax - COALESCE(y.tax_refunded,0)) AS net_tax,
+        CASE WHEN x.responsibility IN ('organizer','organizer_manual') THEN 'organizer' ELSE 'venue_spice' END AS collector
+      FROM orders x LEFT JOIN refunds y ON y.order_id=x.id
+      WHERE ($6::text='all' OR ($6='organizer' AND x.responsibility IN ('organizer','organizer_manual')) OR ($6='venue_spice' AND x.responsibility NOT IN ('organizer','organizer_manual')))
+      ORDER BY x.paid_at DESC`, [start, end, query.organizationId || null, query.eventId || null, query.state || null, scope]);
+    const money = (key: string) => rows.reduce((s: number, r: any) => s + Number(r[key] || 0), 0);
+    const totals = [{ bucket: 'Total', currency: 'USD', taxableSales: money('subtotal'), taxCollected: money('tax'), taxRefunded: money('tax_refunded'), netTaxObligation: money('net_tax'), orders: rows.length }];
+    return { report: 'tax', timezone: 'UTC', start: query.start, end: query.end, generatedAt: new Date().toISOString(), scope, state: query.state || null, organizationId: query.organizationId || null, eventId: query.eventId || null,
+      definition: 'Operational tax collection report by paid order. Net tax obligation subtracts tax portions from completed or manually reconciled refunds; confirm filing requirements with your tax professional.',
+      columns: [{key:'taxableSales',label:'Taxable sales'}, {key:'taxCollected',label:'Tax collected'}, {key:'taxRefunded',label:'Tax refunded'}, {key:'netTaxObligation',label:'Net tax obligation'}, {key:'orders',label:'Orders'}],
+      dimensions: [{key:'state',label:'State'}, {key:'collector',label:'Collector'}, {key:'event_name',label:'Event'}, {key:'organization_name',label:'Organizer'}],
+      rows: rows.map((r:any) => ({ bucket: new Date(r.paid_at).toISOString().slice(0,10), currency: r.currency, state: r.state || 'Unknown', collector: r.collector, event_name: r.event_name, organization_name: r.organization_name, taxableSales: Number(r.subtotal||0), taxCollected: Number(r.tax||0), taxRefunded: Number(r.tax_refunded||0), netTaxObligation: Number(r.net_tax||0), orders: 1 })), totals, previousRows: [], previousTotals: [], breakdown: [], previousBreakdown: [] };
+  }
 
   async authorize(report: ReportName, query: ReportQueryDto, user: Viewer) {
     const admin = [Role.ADMIN, Role.SUPER_ADMIN, Role.PLATFORM_ADMIN].includes(user.role);

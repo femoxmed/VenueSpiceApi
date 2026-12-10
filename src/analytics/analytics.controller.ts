@@ -9,11 +9,22 @@ import { ReportQueryDto } from './dto/report-query.dto';
 import { TrackEventDto } from './dto/track-event.dto';
 import { reportXlsx } from './report-xlsx';
 import { reportCsv } from './report-utils';
+import { TaxReportQueryDto } from './dto/tax-report-query.dto';
 
 @Controller('analytics')
 export class AnalyticsController {
   private readonly rates = new Map<string, { count: number; until: number }>();
   constructor(private readonly analytics: AnalyticsService, private readonly tracking: TrackingService, private readonly config: ConfigService) {}
+
+  @Get('tax') @UseGuards(JwtAuthGuard) @Header('Cache-Control', 'private, no-store')
+  tax(@Query() query: TaxReportQueryDto, @Req() req: { user: { id: string; role: Role } }) { return this.analytics.taxReport(query, req.user); }
+
+  @Get('tax/export') @UseGuards(JwtAuthGuard)
+  async taxExport(@Query() query: TaxReportQueryDto, @Req() req: { user: { id: string; role: Role } }, @Res() res: Response) {
+    const data = await this.analytics.taxReport(query, req.user); res.setHeader('Cache-Control','private, no-store');
+    if (query.format === 'xlsx') { res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.setHeader('Content-Disposition', `attachment; filename="tax-${data.start}-${data.end}.xlsx"`); return res.send(await reportXlsx(data as any)); }
+    res.setHeader('Content-Type','text/csv; charset=utf-8'); res.setHeader('Content-Disposition', `attachment; filename="tax-${data.start}-${data.end}.csv"`); return res.send('\uFEFF' + reportCsv(data as any));
+  }
 
   @Get('reports/:report') @UseGuards(JwtAuthGuard) @Header('Cache-Control', 'private, no-store')
   report(@Param('report') report: string, @Query() query: ReportQueryDto, @Req() req: { user: { id: string; role: Role } }) {
