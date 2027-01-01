@@ -43,6 +43,7 @@ import { BlogEntity } from './blogs/entities/blog.entity';
 import { OrganizationEntity } from './organizations/entities/organization.entity';
 import { OrganizationMemberEntity } from './organizations/entities/organization-member.entity';
 import { EventEntity } from './events/entities/event.entity';
+import { EventReminderEntity } from './events/entities/event-reminder.entity';
 import { EventPrivateAccessTokenEntity } from './events/entities/event-private-access-token.entity';
 import { TicketTypeEntity } from './events/entities/ticket-type.entity';
 import { AgentEntity } from './agents/entities/agent.entity';
@@ -147,7 +148,7 @@ function getBullQueuePrefix(value?: string | null) {
 					BlogEntity,
 					OrganizationEntity,
 					OrganizationMemberEntity,
-					EventEntity,
+					EventEntity, EventReminderEntity,
 					EventPrivateAccessTokenEntity,
 					TicketTypeEntity,
 					AgentEntity,

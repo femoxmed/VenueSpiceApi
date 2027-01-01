@@ -17,6 +17,7 @@ import { EventEntity } from './entities/event.entity';
 import { EventPrivateAccessTokenEntity } from './entities/event-private-access-token.entity';
 import { TicketTypeEntity } from './entities/ticket-type.entity';
 import { VerifyPrivateEventAccessDto } from './dto/verify-private-event-access.dto';
+import { EventRemindersService } from './event-reminders.service';
 
 const MIN_PAID_PRICE = 1;
 
@@ -39,6 +40,7 @@ export class EventsService {
 		private readonly notificationsService: NotificationsService,
 		private readonly configService: ConfigService,
 		private readonly platformSettingsService: PlatformSettingsService,
+		private readonly eventRemindersService: EventRemindersService,
 	) {}
 
 	findAll(organizationId?: string, user?: { id: string; role: Role }) {
@@ -296,6 +298,7 @@ export class EventsService {
 			faqs: this.normalizeFaqs(dto.faqs),
 		});
 		const saved = await this.eventsRepository.save(event);
+		await this.eventRemindersService.ensureDefaults(saved);
 		if (privateAccessToken) {
 			await this.createPrivateAccessTokenRecord(saved, privateAccessToken, user?.id ?? null);
 			return this.withPrivateAccessToken(saved, privateAccessToken);
