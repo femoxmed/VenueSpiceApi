@@ -17,9 +17,20 @@ export class EventRemindersService {
   @Cron('* * * * *')
   async dispatchDue() {
     const now = new Date();
+    await this.backfillUpcomingEvents(now);
     await this.reconcileQueued();
     const due = await this.reminders.createQueryBuilder('r').where('r.status = :status AND r.scheduled_at <= :now', { status: 'scheduled', now }).take(500).getMany();
     for (const reminder of due) await this.dispatch(reminder.id, false);
+  }
+
+  private async backfillUpcomingEvents(now: Date) {
+    const upcoming = await this.events.createQueryBuilder('e')
+      .leftJoinAndSelect('e.organization', 'organization')
+      .where('e.starts_at > :now AND e.starts_at - INTERVAL \'1 hour\' > :now', { now })
+      .andWhere("e.status NOT IN ('cancelled', 'archived')")
+      .take(1000)
+      .getMany();
+    for (const event of upcoming) await this.ensureDefaults(event);
   }
 
   private async reconcileQueued() {
