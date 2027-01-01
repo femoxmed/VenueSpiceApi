@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
+import { BullModule } from '@nestjs/bullmq';
 import { OrganizationEntity } from '../organizations/entities/organization.entity';
 import { OrganizationsModule } from '../organizations/organizations.module';
 import { AuditModule } from '../audit/audit.module';
@@ -17,7 +18,7 @@ import { EventsController } from './events.controller';
 import { EventsService } from './events.service';
 
 @Module({
-  imports: [TypeOrmModule.forFeature([EventEntity, EventPrivateAccessTokenEntity, TicketTypeEntity, OrganizationEntity, TicketOrderEntity, EventReminderEntity]), OrganizationsModule, AuditModule, FinancialLedgerModule, NotificationsModule, PlatformSettingsModule],
+  imports: [BullModule.registerQueue({ name: 'notifications' }), TypeOrmModule.forFeature([EventEntity, EventPrivateAccessTokenEntity, TicketTypeEntity, OrganizationEntity, TicketOrderEntity, EventReminderEntity]), OrganizationsModule, AuditModule, FinancialLedgerModule, NotificationsModule, PlatformSettingsModule],
   controllers: [EventsController, EventRemindersController],
   providers: [EventsService, EventRemindersService],
 	exports: [EventsService],
