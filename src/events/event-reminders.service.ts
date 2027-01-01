@@ -17,8 +17,21 @@ export class EventRemindersService {
   @Cron('* * * * *')
   async dispatchDue() {
     const now = new Date();
+    await this.reconcileQueued();
     const due = await this.reminders.createQueryBuilder('r').where('r.status = :status AND r.scheduled_at <= :now', { status: 'scheduled', now }).take(500).getMany();
     for (const reminder of due) await this.dispatch(reminder.id, false);
+  }
+
+  private async reconcileQueued() {
+    const queued = await this.reminders.find({ where: { status: 'queued' }, take: 500 });
+    for (const reminder of queued) {
+      if (!reminder.providerJobId) continue;
+      const job = await this.queue.getJob(reminder.providerJobId);
+      if (!job) continue;
+      const state = await job.getState();
+      if (state === 'completed') { reminder.status = 'sent'; reminder.sentAt = new Date(); await this.reminders.save(reminder); }
+      else if (state === 'failed') { reminder.status = 'failed'; reminder.failureReason = job.failedReason || 'Email delivery failed'; await this.reminders.save(reminder); }
+    }
   }
 
   async ensureDefaults(event: EventEntity) {
