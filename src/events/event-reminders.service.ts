@@ -55,6 +55,15 @@ export class EventRemindersService {
 
   async sendNow(id: string) { return this.dispatch(id, true); }
 
+  async sendForEvent(eventId: string) {
+    const event = await this.events.findOne({ where: { id: eventId }, relations: ['organization'] });
+    if (!event) throw new NotFoundException('Event not found');
+    await this.ensureDefaults(event);
+    let reminder = await this.reminders.findOne({ where: { eventId, status: 'scheduled' }, order: { scheduledAt: 'ASC' } });
+    if (!reminder) throw new BadRequestException('No unsent reminder is available for this event');
+    return this.dispatch(reminder.id, true);
+  }
+
   async list(eventId?: string) {
     const query = this.reminders.createQueryBuilder('r').leftJoin(EventEntity, 'e', 'e.id = r.event_id').select(['r.id AS id','r.event_id AS "eventId"','r.slot AS slot','r.scheduled_at AS "scheduledAt"','r.status AS status','r.attempt_count AS "attemptCount"','r.sent_at AS "sentAt"','r.failure_reason AS "failureReason"','e.title AS "eventTitle"']).orderBy('r.scheduled_at','ASC');
     if (eventId) query.where('r.event_id = :eventId', { eventId });

@@ -13,5 +13,7 @@ export class EventRemindersController {
   @Get()
   list(@Query('eventId') eventId?: string) { return this.reminders.list(eventId); }
   @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PLATFORM_ADMIN)
+  @Post('event/:eventId/send-now') sendForEvent(@Param('eventId') eventId: string) { return this.reminders.sendForEvent(eventId); }
+  @Roles(Role.ADMIN, Role.SUPER_ADMIN, Role.PLATFORM_ADMIN)
   @Post(':id/send-now') sendNow(@Param('id') id: string) { return this.reminders.sendNow(id); }
 }
